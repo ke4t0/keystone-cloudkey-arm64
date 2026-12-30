@@ -14,28 +14,13 @@ An unofficial, experimental AI Key for a spare UCK-G2-PLUS on a trusted lab LAN.
 
 ## Run directly from GitHub
 
-From a root SSH session on the CloudKey, paste the block below. It downloads a single launcher from this private repository and displays a menu. No clone or SCP is needed. Use a short-lived [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) restricted to this repository with **Contents → Read-only**. Paste it only at the hidden prompt. The token is passed through standard input to curl and stays out of the launcher, command history and process arguments.
+Run this in an interactive Bash session as root on the CloudKey. No GitHub account, token or file transfer is needed.
 
 ```bash
-(
-  set -euo pipefail
-  read -rsp 'GitHub read-only token: ' ks_token </dev/tty
-  echo
-  f=$(mktemp)
-  trap 'rm -f "$f"' EXIT
-  printf 'Authorization: Bearer %s\n' "$ks_token" |
-    curl -qfsS -H @- -H 'Accept: application/vnd.github.raw+json' \
-      'https://api.github.com/repos/ke4t0/keystone-cloudkey-arm64/contents/run.sh?ref=main' -o "$f"
-  unset ks_token
-  bash "$f"
-)
+curl -fsSL https://raw.githubusercontent.com/ke4t0/keystone-cloudkey-arm64/main/run.sh | bash
 ```
 
-This runs the latest code on main as root. Review the scripts and trust the branch before running it. For a fixed version replace the main ref with a reviewed commit SHA. If GitHub CLI is already authenticated on the CloudKey, this shorter alternative works in an interactive SSH session.
-
-```bash
-gh api -H 'Accept: application/vnd.github.raw+json' repos/ke4t0/keystone-cloudkey-arm64/contents/run.sh | bash
-```
+This executes the current launcher on main as root. Review [run.sh](run.sh) before use. To run a specific reviewed revision, replace `main` in the URL with its full commit SHA. The launcher stages the management scripts in a temporary directory and reads menu selections from the terminal.
 
 Existing installations can check status, start, enable boot, or manage AI Port. Select **5** to enable experimental AI Port and confirm the restart. Select **4** to check its status and **6** to roll back. A fresh device offers preflight and interactive installation. The original installer must run from a file so it can save its management script. Only pipe the generated run.sh launcher.
 
