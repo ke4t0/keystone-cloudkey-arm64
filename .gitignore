@@ -1,0 +1,15 @@
+*.log
+*.tgz
+*.zip
+*.onnx
+*.npz
+*.key
+*.pem
+*.bak
+.env*
+__pycache__/
+root/
+dl/
+data/
+address
+config.yaml
