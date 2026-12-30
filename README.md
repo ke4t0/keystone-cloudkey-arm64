@@ -77,6 +77,16 @@ bash keystone-aiport.sh status
 
 Look for a second virtual device in Protect. Test person scans before adding camera streams. AI Port uses the same IP, separate device identity and a conservative one-frame-per-second configuration. To revert, remove the AI Port from Protect if adopted, then run `bash keystone-aiport.sh disable`. It refuses to overwrite intervening configuration edits. The downloaded model and backups remain on disk.
 
+### AI Port troubleshooting
+
+Choose **9** in the launcher or run this read-only diagnostic. It checks the service, previous change marker, detector checksum, Python permissions, TCP 443 inside the private namespace and recent startup errors. Review logs for private data before sharing.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ke4t0/keystone-cloudkey-arm64/main/run.sh | bash -s -- aiport-diagnose
+```
+
+Enable accepts y or yes. If AI Port is already listening, check its adoption in Protect before attempting any rollback. A missing detector and empty Python capabilities are expected before the first activation.
+
 ## Development and attribution
 
 After editing a script or tools/menu.sh, regenerate run.sh with `python3 tools/build-launcher.py`. Run `bash tests/check.sh` from a Linux checkout with Bash, Python 3 and standard Linux utilities. These offline tests check shell syntax, subnet validation, and AI Port configuration changes. They do not install anything.

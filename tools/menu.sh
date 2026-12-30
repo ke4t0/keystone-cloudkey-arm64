@@ -1,9 +1,20 @@
 # The embedded scripts have already been verified and staged in $stage.
+confirm(){
+ local answer
+ while true; do
+  read -r -p "$1 [y/N] " answer </dev/tty || return 1
+  case ${answer,,} in
+   y|yes) return 0;;
+   ''|n|no) echo 'Cancelled.'; return 1;;
+   *) echo 'Please enter y or n.';;
+  esac
+ done
+}
 launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -12,6 +23,7 @@ launch(){
   if [[ -f $base/ready ]]; then
    echo 'Existing install detected. No reinstall.'
    echo '1) AI Key status    2) Start AI Key    3) Enable startup at boot'
+   echo '9) AI Port diagnostics (read only)'
    echo '4) AI Port status   5) Enable AI Port  6) Disable AI Port'
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
@@ -33,21 +45,19 @@ launch(){
    read -r -p 'Type ACCEPT to install and start: ' answer </dev/tty
    [[ $answer == ACCEPT ]] || { echo 'Cancelled.'; return 0; }
    bash "$stage/install.sh" install "$addr" "$gw" "${host:-$gw}" --accept-research
-   read -r -p 'Enable delayed startup at boot? [y/N] ' answer </dev/tty
-   if [[ $answer == [yY] ]]; then bash "$stage/enable-boot.sh"; fi
+   if confirm 'Enable delayed startup at boot?'; then bash "$stage/enable-boot.sh"; fi
    ;;
   1|status) bash "$stage/install.sh" status;;
   2|start) bash "$stage/install.sh" start;;
   verify) bash "$stage/install.sh" verify;;
   3|boot) bash "$stage/enable-boot.sh";;
+  9|aiport-diagnose) bash "$stage/keystone-aiport.sh" diagnose;;
   4|aiport-status) bash "$stage/keystone-aiport.sh" status;;
   5|aiport-enable)
    echo 'Experimental. This grants privileged port binding to the isolated Python interpreter and restarts Keystone.'
-   read -r -p 'Enable AI Port? [y/N] ' answer </dev/tty
-   if [[ $answer == [yY] ]]; then bash "$stage/keystone-aiport.sh" enable; fi;;
+   if confirm 'Enable AI Port?'; then bash "$stage/keystone-aiport.sh" enable; fi;;
   6|aiport-disable)
-   read -r -p 'Restore pre-AI Port settings and restart Keystone? [y/N] ' answer </dev/tty
-   if [[ $answer == [yY] ]]; then bash "$stage/keystone-aiport.sh" disable; fi;;
+   if confirm 'Restore pre-AI Port settings and restart Keystone?'; then bash "$stage/keystone-aiport.sh" disable; fi;;
   *) echo 'Unknown selection. Use --help.' >&2; return 2;;
  esac
 }

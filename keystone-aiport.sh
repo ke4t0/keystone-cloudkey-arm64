@@ -1,6 +1,6 @@
 #!/bin/bash
 # Add AI Port to an existing /data Keystone ARM64 v0.1.15 installation.
-# Usage: bash keystone-aiport.sh enable | status | disable
+# Usage: bash keystone-aiport.sh enable | status | diagnose | disable
 set -Eeuo pipefail
 umask 077
 B=/data/keystone-arm64
@@ -92,7 +92,7 @@ if s["version"]!="0.1.15" or s["aiport"]["enabled"] or not s["control"]["connect
  current=$(caps)
  [[ -z $current || $current == "$P cap_net_bind_service=ep" ]] || fail "Unexpected file capabilities: $current"
  work=$(mktemp -d "$B/aiport-stage.XXXXXX")
- trap 'rm -rf -- "$work"' EXIT
+ trap "rm -rf -- '$work'" EXIT
  cp "$C" "$work/before"
  patch "$C" "$work/after"
  echo "Downloading YOLOX Tiny from the upstream YOLOX release."
@@ -125,12 +125,47 @@ if s["version"]!="0.1.15" or s["aiport"]["enabled"] or not s["control"]["connect
  done
  fail "Startup checks failed."
 }
+diagnose(){
+ echo 'Keystone AI Port diagnostics (read only)'
+ systemctl is-active "$U" || :
+ if [[ -d $S ]]; then
+  echo 'Previous AI Port change found. Do not reinstall.'
+  if cmp -s "$S/after" "$C"; then echo 'Configuration matches AI Port change.'; fi
+  if cmp -s "$S/before" "$C"; then echo 'Configuration matches backup.'; fi
+ else
+  echo 'No AI Port change marker.'
+ fi
+ if [[ -f $C ]]; then
+  awk '/^aiport:/{a=1;next} /^[^[:space:]]/{a=0} a && /^  (enabled|mgmt_port|detector_variant):/{print}' "$C"
+ fi
+ echo 'Keystone Python capabilities (empty before activation is normal):'
+ caps || echo 'getcap failed'
+ df -h "$B" | tail -1
+ if [[ -f $R/opt/ks64-aiport/yolox_tiny.onnx ]]; then
+  echo "$H  $R/opt/ks64-aiport/yolox_tiny.onnx" | sha256sum -c - || :
+ else
+  echo 'YOLOX Tiny has not been staged.'
+ fi
+ if [[ -e /run/netns/ks64lab ]]; then
+  ip netns exec ks64lab python3 -c '
+import socket
+s=socket.socket()
+s.settimeout(2)
+print("Namespace TCP 443:", "listening" if s.connect_ex(("127.0.0.1",443))==0 else "no local listener")' || :
+  report || echo 'Could not read Keystone status.'
+ else
+  echo 'Keystone namespace missing. Check the AI Key service.'
+ fi
+ echo 'Recent startup messages from this boot:'
+ journalctl -b -u "$U" --no-pager -o cat | grep -Ei 'AI Port management|AI Port failed|PermissionError|Permission denied|cannot open shared object|FileNotFoundError|ModuleNotFoundError|MemoryError|oom-kill|failed with result|address already in use|YOLOX.*(error|failed)|^ValueError:' | tail -12 || :
+}
 main(){
  [[ $EUID == 0 && -f $B/ready && $(stat -c %u:%a "$B") == 0:700 ]] || fail "Run as root on the installed CloudKey."
  case ${1:-status} in
+ diagnose) diagnose; return;;
  status) report; return;;
  enable|disable) ;;
- *) fail "Use enable, status or disable";;
+ *) fail "Use enable, status, diagnose or disable";;
  esac
  exec 9>/run/ks64lab.lock
  flock -n 9 || fail "Keystone management is busy."

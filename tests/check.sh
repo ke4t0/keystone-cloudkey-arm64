@@ -32,3 +32,11 @@ bash -s -- --help < run.sh | grep -q 'Usage: run.sh'
 sed 's/^# Experimental UCKP/# Changed UCKP/' run.sh > "$tmp/corrupt"
 if bash "$tmp/corrupt" --help >/dev/null; then echo 'Corruption test failed'; exit 1; fi
 echo 'Launcher checks passed.'
+(
+ sed 's|</dev/tty||g' tools/menu.sh > "$tmp/menu"
+ source "$tmp/menu"
+ for answer in y Y yes Yes YES; do confirm 'Test' <<< "$answer"; done
+ if confirm 'Test' <<< no >/dev/null; then exit 1; fi
+ confirm 'Test' <<< $'invalid\ny' >/dev/null
+)
+echo 'Confirmation tests passed.'
