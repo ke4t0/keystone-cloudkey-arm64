@@ -169,6 +169,7 @@ main(){
  esac
  exec 9>/run/ks64lab.lock
  flock -n 9 || fail "Keystone management is busy."
+ [[ ! -e $B/stt-before.yaml ]] || fail "Use stt-off before changing AI Port."
  [[ ! -d $B/low-power-backup ]] || fail "Use low-power-off to restore Tiny before changing AI Port."
  if [[ $1 == enable ]]; then enable; else restore; fi
 }

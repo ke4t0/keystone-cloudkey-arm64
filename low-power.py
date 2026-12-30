@@ -205,6 +205,7 @@ def main(mode):
         return
     with open('/run/ks64lab.lock','a') as lock:
         fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        require(not (BASE/"stt-before.yaml").exists(), "Use stt-off before changing low-power mode.")
         if mode=='enable':
             enable()
         elif mode=='disable' and BACKUP.is_dir():

@@ -2,7 +2,7 @@
 
 An unofficial, experimental AI Key for a spare UCK-G2-PLUS on a trusted lab LAN. Runs Keystone 0.1.15 in an ARM64 Debian filesystem with a separate macvlan IP. Protect runs on a separate console. The installer downloads pinned packages and models and runs without a Docker daemon.
 
-**Current status** — AI Key adoption, camera event indexing, Find Anything and a normal reboot were observed on one CloudKey using Protect. The installation survived one firmware upgrade, with manual startup afterwards. AI Port is an experimental add-on. Its detector ran under ARM64 emulation. AI Port adoption and camera pairing were observed on a CloudKey. ReID accuracy, continuous recording and low-power operation still need hardware validation. Face matching and plate recognition accuracy are unverified.
+**Current status** — AI Key adoption, camera event indexing, Find Anything and a normal reboot were observed on one CloudKey using Protect. The installation survived one firmware upgrade, with manual startup afterwards. AI Port is an experimental add-on. Its detector ran under ARM64 emulation. AI Port adoption and camera pairing were observed on a CloudKey. Low-power mode processed an ONVIF substream and emitted person and face events on one unit. ReID accuracy and continuous recording still need hardware validation. Face matching and plate recognition accuracy are unverified.
 
 ## Before installing
 
@@ -100,6 +100,19 @@ curl -fsSL https://raw.githubusercontent.com/ke4t0/keystone-cloudkey-arm64/main/
 ```
 
 Enable accepts y or yes. If AI Port is already listening, check its adoption in Protect before attempting any rollback. A missing detector and empty Python capabilities are expected before the first activation.
+
+## Local English transcription (experimental)
+
+On an existing connected AI Key, select **13** to enable, **14** for status or **15** to restore the previous configuration. Direct activation from an interactive root shell:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ke4t0/keystone-cloudkey-arm64/main/run.sh | bash -s -- stt-enable
+```
+
+- The launcher downloads and verifies four [Whisper Tiny files](https://huggingface.co/onnx-community/whisper-tiny/tree/ff4177021cc41f7db950912b73ea4fdf7d01d8e7) before restarting Keystone. The restart briefly interrupts AI Port. Activation checks the CPU providers, control and search connections, and frame progress on previously analysing cameras. A failed activation attempts to restore the prior configuration and restart.
+- Keystone uses two ONNX threads per session, INT8 and English. Speech jobs defer to live captions. Only the first 30 seconds of audio per request are eligible. This applies to all eligible cameras when Protect requests transcription. Check microphone permissions and recording settings before enabling. Audio is processed locally and results go to Protect. Keystone can include transcript text in its recent activity.
+- Run the same command with `stt-status` after a new speech event. Check `ready=True`, an increasing `segments` count, and the actual words in Protect. An empty result can still increment `completed`. Counters reset on restart. An English sample was transcribed under ARM64 emulation. Device latency and live Protect integration remain unverified.
+- Use `stt-off` before changing AI Port or low-power mode. This restarts Keystone and leaves verified model files on disk for reuse. Rollback refuses to overwrite unrelated configuration edits. The pre-change file is stored at `/data/keystone-arm64/stt-before.yaml` while enabled.
 
 ## Development and attribution
 

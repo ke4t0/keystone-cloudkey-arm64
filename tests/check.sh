@@ -41,3 +41,4 @@ echo 'Launcher checks passed.'
 )
 echo 'Confirmation tests passed.'
 python3 tests/low-power.py
+python3 -B tests/transcription.py "$tmp/after"
