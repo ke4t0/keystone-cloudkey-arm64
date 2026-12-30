@@ -12,7 +12,34 @@ An unofficial, experimental AI Key for a spare UCK-G2-PLUS on a trusted lab LAN.
 - Reserve an unused second IPv4 address outside DHCP on the CloudKey subnet. The switch must allow another MAC. Protect can run on your gateway. The address check does not detect other devices using the proposed IP.
 - Research use only for this model selection. Review [MobileCLIP2 terms](https://github.com/apple/ml-mobileclip/blob/main/LICENSE_MODELS) and [InsightFace terms](https://github.com/deepinsight/insightface#license) before accepting. No model weights, credentials, device backups or recordings are included.
 
-## Fresh installation
+## Run directly from GitHub
+
+From a root SSH session on the CloudKey, paste the block below. It downloads a single launcher from this private repository and displays a menu. No clone or SCP is needed. Use a short-lived [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) restricted to this repository with **Contents → Read-only**. Paste it only at the hidden prompt. The token is passed through standard input to curl and stays out of the launcher, command history and process arguments.
+
+```bash
+(
+  set -euo pipefail
+  read -rsp 'GitHub read-only token: ' ks_token </dev/tty
+  echo
+  f=$(mktemp)
+  trap 'rm -f "$f"' EXIT
+  printf 'Authorization: Bearer %s\n' "$ks_token" |
+    curl -qfsS -H @- -H 'Accept: application/vnd.github.raw+json' \
+      'https://api.github.com/repos/ke4t0/keystone-cloudkey-arm64/contents/run.sh?ref=main' -o "$f"
+  unset ks_token
+  bash "$f"
+)
+```
+
+This runs the latest code on main as root. Review the scripts and trust the branch before running it. For a fixed version replace the main ref with a reviewed commit SHA. If GitHub CLI is already authenticated on the CloudKey, this shorter alternative works in an interactive SSH session.
+
+```bash
+gh api -H 'Accept: application/vnd.github.raw+json' repos/ke4t0/keystone-cloudkey-arm64/contents/run.sh | bash
+```
+
+Existing installations can check status, start, enable boot, or manage AI Port. Select **5** to enable experimental AI Port and confirm the restart. Select **4** to check its status and **6** to roll back. A fresh device offers preflight and interactive installation. The original installer must run from a file so it can save its management script. Only pipe the generated run.sh launcher.
+
+## Manual installation via SCP
 
 Copy the three scripts from this repository to the CloudKey. Replace the example address with the management IP.
 
@@ -67,7 +94,7 @@ Look for a second virtual device in Protect. Test person scans before adding cam
 
 ## Development and attribution
 
-Run `bash tests/check.sh` from a Linux checkout with Bash, Python 3 and standard Linux utilities. These offline tests check shell syntax, subnet validation, and AI Port configuration changes. They do not install anything.
+After editing a script or tools/menu.sh, regenerate run.sh with `python3 tools/build-launcher.py`. Run `bash tests/check.sh` from a Linux checkout with Bash, Python 3 and standard Linux utilities. These offline tests check shell syntax, subnet validation, and AI Port configuration changes. They do not install anything.
 
 - [Keystone](https://github.com/seeARMS/keystone) by Colin Armstrong provides the AI Key, AI Port and ARM64 image.
 - [sdona49’s CloudKey port](https://github.com/sdona49/keystone-cloudkey/tree/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd) provides the lightweight MobileCLIP2 application code. The installer lists source hashes and the ARM64 manifest digest.

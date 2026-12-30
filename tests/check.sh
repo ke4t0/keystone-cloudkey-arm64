@@ -27,3 +27,8 @@ sed -n '/^ cat > .*config.yaml.*CFG/,/^CFG$/p' install.sh | sed '1d;$d' > "$tmp/
  if patch "$tmp/after" "$tmp/bad" 2>/dev/null; then exit 1; fi
 )
 echo 'Syntax, address validation and AI Port config checks passed.'
+python3 tools/build-launcher.py --check
+bash -s -- --help < run.sh | grep -q 'Usage: run.sh'
+sed 's/^# Experimental UCKP/# Changed UCKP/' run.sh > "$tmp/corrupt"
+if bash "$tmp/corrupt" --help >/dev/null; then echo 'Corruption test failed'; exit 1; fi
+echo 'Launcher checks passed.'
