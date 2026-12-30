@@ -14,7 +14,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -23,7 +23,7 @@ launch(){
   if [[ -f $base/ready ]]; then
    echo 'Existing install detected. No reinstall.'
    echo '1) AI Key status    2) Start AI Key    3) Enable startup at boot'
-   echo '9) AI Port diagnostics (read only)'
+   echo '9) AI Port diagnostics   10) Low power   11) Stream status   12) Restore Tiny'
    echo '4) AI Port status   5) Enable AI Port  6) Disable AI Port'
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
@@ -51,6 +51,12 @@ launch(){
   2|start) bash "$stage/install.sh" start;;
   verify) bash "$stage/install.sh" verify;;
   3|boot) bash "$stage/enable-boot.sh";;
+  10|low-power)
+   echo 'Experimental. Restarts Keystone and uses YOLOX Nano. ONVIF analysis pauses if no substream is found. Main recording needs H.264.'
+   if confirm 'Enable low-power mode?'; then python3 "$stage/low-power.py" enable; fi;;
+  11|low-power-status) python3 "$stage/low-power.py" status;;
+  12|low-power-off)
+   if confirm 'Restore previous AI Port settings and restart?'; then python3 "$stage/low-power.py" disable; fi;;
   9|aiport-diagnose) bash "$stage/keystone-aiport.sh" diagnose;;
   4|aiport-status) bash "$stage/keystone-aiport.sh" status;;
   5|aiport-enable)

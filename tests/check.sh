@@ -40,3 +40,4 @@ echo 'Launcher checks passed.'
  confirm 'Test' <<< $'invalid\ny' >/dev/null
 )
 echo 'Confirmation tests passed.'
+python3 tests/low-power.py

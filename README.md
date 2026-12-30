@@ -2,7 +2,7 @@
 
 An unofficial, experimental AI Key for a spare UCK-G2-PLUS on a trusted lab LAN. Runs Keystone 0.1.15 in an ARM64 Debian filesystem with a separate macvlan IP. Protect runs on a separate console. The installer downloads pinned packages and models and runs without a Docker daemon.
 
-**Current status** — AI Key adoption, camera event indexing, Find Anything and a normal reboot were observed on one CloudKey using Protect. The installation survived one firmware upgrade, with manual startup afterwards. AI Port is an experimental add-on. Its detector ran under ARM64 emulation. Adoption, ReID accuracy and continuous camera processing still need hardware testing. Face matching and plate recognition accuracy are unverified.
+**Current status** — AI Key adoption, camera event indexing, Find Anything and a normal reboot were observed on one CloudKey using Protect. The installation survived one firmware upgrade, with manual startup afterwards. AI Port is an experimental add-on. Its detector ran under ARM64 emulation. AI Port adoption and camera pairing were observed on a CloudKey. ReID accuracy, continuous recording and low-power operation still need hardware validation. Face matching and plate recognition accuracy are unverified.
 
 ## Before installing
 
@@ -76,6 +76,20 @@ bash keystone-aiport.sh status
 ```
 
 Look for a second virtual device in Protect. Test person scans before adding camera streams. AI Port uses the same IP, separate device identity and a conservative one-frame-per-second configuration. To revert, remove the AI Port from Protect if adopted, then run `bash keystone-aiport.sh disable`. It refuses to overwrite intervening configuration edits. The downloaded model and backups remain on disk.
+
+### Low-power ONVIF analysis (experimental)
+
+After adopting AI Port, run the launcher and select **10** or use the following command. Confirm the brief service interruption. The patch requires the unmodified pinned Keystone 0.1.15 AI Port source and the AI Port profile installed above.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ke4t0/keystone-cloudkey-arm64/main/run.sh | bash -s -- low-power
+```
+
+The main recording path is unchanged. For Protect live view and recording use H.264 on the camera. Configure a lower-resolution H.264 ONVIF profile with the same framing. The default ONVIF detector reuses that relay or tries a direct RTSP decode when an advertised profile fails the AVC check. Direct analysis cannot fix HEVC recording. Cameras without a usable substream pause detection. UniFi restreams and custom camera-clock or alarm-driven pipelines keep their standard input. This affects live AI Port object detection, not the AI Key's event footage downloads.
+
+The add-on verifies YOLOX Nano, keeps keyframe-only sampling at 1 FPS with a 640 px analysis width cap, and preserves the existing CPU backend. Nano trades possible accuracy for lower processing cost and is shared by person scans. Hardware decoding is not enabled. One successful 4K relay or smooth detection is not guaranteed.
+
+**11** or `low-power-status` reports the selected source, frame counters and AVC compatibility. Compare two samples 30 seconds apart. Check that framesAnalyzed grows and analyzerStalled stays false. Verify recordings in Protect separately. **12** or `low-power-off` restores the previous files and restarts Keystone. Use it before disabling AI Port. Activation also attempts rollback if connections fail or previously paired cameras do not deliver two analyzed frames within the startup window. A power interruption can leave a backup requiring manual rollback. The backup under /data/keystone-arm64 contains private configuration. Do not share it.
 
 ### AI Port troubleshooting
 
