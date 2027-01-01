@@ -167,3 +167,25 @@ Wait for any benchmark to finish before restarting Keystone. For an existing enh
 Adaptive scheduling remains opt-in. When a foreground job is active, a second ordinary job may wait until it is four seconds old under a CPU frequency cap, at least 90% non-idle time or less than 400 MiB available. Below 256 MiB the age threshold is ten seconds. Interactive requests, reverification and jobs within 30 seconds of their deadline bypass this additional hold. Existing speech priority rules still apply. The liveHolds counter counts deferred dispatch checks, including repeated checks for the same job. Thermal limits and CPU governors remain unchanged.
 
 To test the scheduler on a unit with LPR options installed, record your options and restore LPR with 22. If an older scheduler is installed, restore it with 18. Enable 16, then reapply your LPR options in their original order. Each change restarts Keystone. To undo this test restore LPR first, then disable the scheduler and reapply your original LPR options. Compare similar camera workloads and check queue growth and timeouts. Hardware gains have not been established.
+
+## Memory mode
+
+Test one CloudKey at a time. Let existing benchmarks finish first. From the directory containing the new launcher, run the following commands on the test unit. Keep the other unit unchanged for comparison.
+
+```bash
+bash run.sh vision-status
+bash run.sh memory-on
+bash run.sh vision-status
+```
+
+The optional mode uses Keystone's existing lazy text encoder and unloads it after at most 120 idle seconds. It disables ONNX thread spinning for CLIP, uses eight tags per index batch and runs the vision graph one image at a time. FP32 vision stays loaded. The first search after unloading may take longer and large batches may lose throughput. The allocator may retain memory. Camera settings, speech, the database and cached embeddings are unchanged.
+
+Search in Find Anything, check status, then check again after three minutes without queries or index building. Look for an increase in `textModelUnloads` and a false `textModelLoaded`. Search again to confirm reload. Compare available memory, queues and dropped frames under similar loads with `bash run.sh dashboard`. Stop the dashboard with Ctrl+C.
+
+Use `bash run.sh memory-off` to restore the saved embedder. Both switches restart Keystone and interrupt active work. The launcher checks the pinned source before patching, then waits up to three minutes for connections and previously active cameras. If checks fail it attempts to restore the previous file and restart. Verify status afterwards. If the source has changed independently the launcher refuses to overwrite it.
+
+### Optional comparison
+
+Run `bash run.sh vision-test` while idle. It checks the installed FP32 model and downloads the [publisher's INT8 file](https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx) into memory, verifying both SHA-256 digests. Each probe runs separately in a new network namespace with four CPU threads. It uses synthetic inputs only, one warm-up and eight timed calls. At least 320 MiB available memory is required before each run. The probe temporarily adds CPU and memory load. It never selects INT8 for live search or writes to the index.
+
+Lower median milliseconds means faster inference. Cosine similarities near one indicate similar vector directions for the four inputs. Near-zero values in development testing raised compatibility concerns. These checks cannot establish real-world retrieval accuracy.

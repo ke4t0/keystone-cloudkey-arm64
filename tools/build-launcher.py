@@ -9,7 +9,7 @@ stage=$(mktemp -d /tmp/keystone.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 stage_files(){
 """
-for name in ('install.sh', 'enable-boot.sh', 'keystone-aiport.sh', 'low-power.py', 'transcription.py', 'adaptive.py', 'scheduler.py', 'plates.py', 'plate_patch.py', 'dashboard.py'):
+for name in ('install.sh', 'enable-boot.sh', 'keystone-aiport.sh', 'low-power.py', 'transcription.py', 'adaptive.py', 'scheduler.py', 'plates.py', 'plate_patch.py', 'dashboard.py', 'vision.py', 'vision_probe.py'):
     data = (root / name).read_text()
     digest = hashlib.sha256(data.encode()).hexdigest()
     assert data.endswith('\n') and '\nKS_SCRIPT\n' not in data

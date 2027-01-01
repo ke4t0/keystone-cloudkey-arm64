@@ -41,6 +41,8 @@ Run the launcher again whenever you want to change a setting. Enabling or restor
 | Plate recognition | **20** Enhanced OCR · **21** Diagnostics · **22** Restore | Start with **24** for baseline counters. Compare results before and after **20**. |
 | Australian plates | **23** Enable format hints | Optional. Keeps custom plates eligible. [LPR guide](GUIDE.md#plate-recognition) |
 | Live dashboard | **25** Read-only status | Shows memory, CPU frequency ceiling, queues, camera counters and LPR results every five seconds. Exit with Ctrl+C. |
+| Vision | **26** Status · **27** Compare | Synthetic FP32 and INT8 test only. Live search keeps FP32. |
+| [Memory mode](GUIDE.md#memory-mode) | **28** Enable · **29** Restore | Unloads idle search text and reduces batch sizes. Both actions restart Keystone. |
 
 **Test status.** Live indexing, Find Anything, AI Port detections and speech segments have been observed on hardware. The add-ons are experimental. Scheduling gains, continuous recording, face matching, ReID and plate recognition accuracy still need validation.
 

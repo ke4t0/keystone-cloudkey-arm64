@@ -44,3 +44,4 @@ python3 tests/low-power.py
 python3 -B tests/transcription.py "$tmp/after"
 python3 -B tests/adaptive-check.py
 python3 -B tests/plate-check.py
+python3 -B tests/vision-check.py
