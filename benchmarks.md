@@ -6,7 +6,7 @@ These measurements come from live camera workloads on CloudKey Gen2 Plus hardwar
 
 ## Endurance test • approximately 27 hours
 
-**The two units completed 7,730 of 7,841 finished jobs (98.6%).** Both ran YOLOX Nano, local Whisper Tiny INT8 and historical indexing. Neither service reported an automatic restart. Three of the six paired camera analysers still showed zero frames and a stalled status at capture.
+**The two units completed 7,730 of 7,841 finished jobs (98.6%).** Both ran YOLOX Nano, local Whisper Tiny INT8 and historical indexing. Neither service reported an automatic restart. **All three connected cameras recorded analysed frames and none reported a stall at capture.** The other three paired cameras were disconnected.
 
 Service age comes from the systemd activation time and the host clock at collection. Each unit contributed one cumulative snapshot, taken roughly 90 seconds apart. The combined average was approximately **287 completed jobs per hour** over the observed service lifetimes. This includes multiple kinds of work on the same events.
 
@@ -35,7 +35,9 @@ All three queues were empty at capture on each unit, with one live job active pe
 | Metric | CloudKey 1 | CloudKey 2 |
 | --- | ---: | ---: |
 | AI Port mode | Standard stream selection, Nano override | Nano low power |
-| Analysers stalled / paired | 2 / 4 | 1 / 2 |
+| Connected cameras with analysed frames / connected | 2 / 2 | 1 / 1 |
+| Connected cameras reporting a stall | 0 | 0 |
+| Disconnected cameras still paired | 2 | 1 |
 | Frames analysed / dropped | 136,875 / 8,960 | 96,785 / 351 |
 | Detector frames / emitted events | 3,740 / 321 | 1,959 / 184 |
 | Face events scanned / matches | 742 / 0 | 836 / 0 |
@@ -47,7 +49,7 @@ All three queues were empty at capture on each unit, with one live job active pe
 
 Each CPU sample uses 60 five-second intervals, excluding the boot average. Both thermal logs showed the CPU frequency ceiling moving between 1.805 and 2.016 GHz. The last 30 entries per host cannot establish time spent throttled over the full run. A single memory snapshot cannot establish a leak.
 
-CloudKey 2's stalled camera was waiting for a substream. Its active analyser used an 848 × 480 substream. CloudKey 1's configuration label still read standard, but its inference counters confirmed Nano. Both face galleries were empty. Plate accuracy was unverified.
+Keystone flagged the three disconnected cameras as stalled because no frames arrived. They are excluded from the connected-camera counts. This snapshot cannot establish continuous availability over the whole run. CloudKey 2’s connected camera used an 848 × 480 substream. CloudKey 1's configuration label still read standard, but its inference counters confirmed Nano. Both face galleries were empty. Plate accuracy was unverified.
 
 ### CPU inference runs
 
@@ -108,7 +110,7 @@ Speech accounted for all 82 recorded job failures across 317 finished speech req
 | --- | ---: | ---: |
 | Detector profile | Standard, YOLOX Tiny | Low power, YOLOX Nano |
 | Cameras reporting frames / paired | 2 / 4 | 1 / 2 |
-| Stalled analysers | 2 | 1 |
+| Raw stall flags across all paired cameras | 2 | 1 |
 | Frames analysed / dropped | 3,524 / 2,275 | 2,889 / 80 |
 | Detector frames / events emitted | 549 / 439 | 90 / 34 |
 | Mean / peak host non-idle CPU | 52.8% / 85% | 50.5% / 82% |
@@ -118,7 +120,7 @@ Speech accounted for all 82 recorded job failures across 317 finished speech req
 | Sampled clock across eight cores | 1.805 GHz | 2.016 GHz |
 | TSENS range, raw readings | 577–651 | 580–693 |
 
-CPU figures use 11 five-second intervals per host, excluding the boot average. Memory, clocks and sensors are point readings. Sensor scaling was unverified. Both logs showed relay interruptions. The stalled Nano camera was waiting for a substream. Different camera counts, clocks, workloads and observation periods prevent attributing the performance differences to detector choice alone.
+CPU figures use 11 five-second intervals per host, excluding the boot average. Memory, clocks and sensors are point readings. Sensor scaling was unverified. Both logs showed relay interruptions. The earlier sample did not independently track camera connectivity. A stall flag alone cannot distinguish a disconnected camera from an analyser fault. Different camera counts, clocks, workloads and observation periods prevent attributing the performance differences to detector choice alone.
 
 ## Earlier single-unit observations
 
