@@ -46,3 +46,13 @@ Run the launcher again whenever you want to change a setting. Enabling or restor
 - If an update stops automatic startup, check **1**, start with **2** if needed, then select **3** to register boot startup again.
 - Undo enabled options in reverse order. Disable transcription before changing low-power mode or AI Port. Restore Tiny before removing AI Port.
 - Keep backups, logs, transcripts and device details private. See the [guide](GUIDE.md) for manual installation, diagnostics, rollback, credits and licences.
+
+## Credits
+
+This port builds on the work of three upstream projects.
+
+- **[Colin Armstrong (seeARMS) and the Keystone contributors](https://github.com/seeARMS/keystone)** built Keystone, including the AI Key, AI Port and ARM64 runtime.
+- **[sdona49](https://github.com/sdona49/keystone-cloudkey/tree/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd)** adapted Keystone for CloudKey and supplied the lightweight MobileCLIP2 integration used here.
+- **[Olli0103](https://github.com/Olli0103/unifi-protect-local-ai)** developed code that Keystone adapted for Protect communication, adoption and AI processing.
+
+See the upstream [copyright and contributor notices](https://github.com/sdona49/keystone-cloudkey/blob/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd/NOTICE), [Apache 2.0 licence](https://github.com/sdona49/keystone-cloudkey/blob/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd/LICENSE) and [model credits](GUIDE.md#development-and-attribution).

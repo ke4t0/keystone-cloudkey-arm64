@@ -98,7 +98,15 @@ After editing a script or tools/menu.sh, regenerate run.sh with `python3 tools/b
 
 - [Keystone](https://github.com/seeARMS/keystone) by Colin Armstrong provides the AI Key, AI Port and ARM64 image.
 - [sdona49’s CloudKey port](https://github.com/sdona49/keystone-cloudkey/tree/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd) provides the lightweight MobileCLIP2 application code. The installer lists source hashes and the ARM64 manifest digest.
-- [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) supplies the optional detector.
+- Keystone credits [Olli0103’s unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai) for portions of the control, adoption, TLS, worker and AI Port code. See [Keystone’s original NOTICE](https://github.com/sdona49/keystone-cloudkey/blob/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd/NOTICE) for the full acknowledgements.
+
+| Function | Model and distribution credits |
+| --- | --- |
+| Visual search | [Apple MobileCLIP2](https://github.com/apple/ml-mobileclip) and [felixhrdyn’s ONNX export](https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx) |
+| Face detection and matching | [InsightFace](https://github.com/deepinsight/insightface) |
+| Plate detection and reading | [faisalthaheem’s Open LPR models](https://huggingface.co/faisalthaheem/open-lpr-models) and [ankandrew’s fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) |
+| AI Port object detection | [Megvii YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) Tiny and Nano |
+| Transcription | [OpenAI Whisper](https://github.com/openai/whisper) and [ONNX Community’s Tiny export](https://huggingface.co/onnx-community/whisper-tiny) |
 
 Third-party components retain their respective licences. This project is independent of Ubiquiti. No public distribution licence has been selected for these packaging scripts.
 
