@@ -123,3 +123,25 @@ After editing a script or tools/menu.sh, regenerate run.sh with `python3 tools/b
 - [YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) supplies the optional detector.
 
 Third-party components retain their respective licences. This project is independent of Ubiquiti. No public distribution licence has been selected for these packaging scripts.
+
+## Measuring performance and scheduling
+
+Run these commands from a downloaded copy of run.sh on an existing installation. The benchmark alone makes no configuration changes.
+
+```bash
+bash run.sh benchmark 600 > before.json
+bash run.sh adaptive-enable
+bash run.sh adaptive-status
+# After the cameras reconnect and the models warm up
+bash run.sh benchmark 600 > after.json
+# To revert the scheduler
+bash run.sh adaptive-off
+```
+
+Benchmark intervals accept 10 to 604800 seconds, default 300. Keep the session running. CPU non-idle time includes I/O wait. Available memory and CPU are sampled every five seconds. Job counters and queue depth are read at the endpoints. Disconnected paired cameras can still raise stall flags. Compare similar workloads on the same unit and check sample counts. A service restart invalidates the interval.
+
+The experimental scheduler is opt-in. Enabling or restoring it restarts Keystone, interrupts streams and resets counters. It checks the worker checksum, backs up the original and attempts rollback if startup checks fail. Restore before changing the worker or upgrading. Test on one device first. Dispatch has been tested under ARM64 emulation. Hardware performance is unmeasured.
+
+- Up to two foreground jobs can run, with one speech job at a time. Speech can overlap captions after a shorter hold and gains priority over ordinary captions after 20 seconds. Interactive requests retain priority.
+- New historical batches wait for foreground work to clear. Sustained live traffic can delay them indefinitely. Protect must send the jobs. This option cannot trigger a backfill.
+- The scheduler normally admits one historical batch. Three consecutive samples below 55% non-idle with at least 640 MiB available and no detected CPU frequency cap allow two. High load, a cap or less than 400 MiB available slows admission. Below 256 MiB new historical work pauses. Status shows the most recent backfill decision. CPU limits and thermal protections stay unchanged.

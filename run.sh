@@ -959,6 +959,316 @@ if __name__=='__main__':
         sys.exit(str(exc))
 KS_SCRIPT
 echo "501288447a209ddd336565d25ad74107655bef680f06bb847aa70d2e956d1386  $stage/transcription.py" | sha256sum -c --status
+cat > "$stage/adaptive.py" <<'KS_SCRIPT'
+"""Opt-in CloudKey queue policy and local aggregate sampling."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import sys
+import time
+
+lib = runpy.run_path(str(Path(__file__).with_name('low-power.py')))
+BASE, ROOT, UNIT, status, atomic, require = (
+    lib[k] for k in ('BASE','ROOT','UNIT','status','atomic','require'))
+WORKER = lib['SOURCE'].with_name('worker.py')
+BACKUP = BASE / 'worker-before-adaptive.py'
+DIGEST = 'ab5974ac65c086c455bff722b02c2a2c76a3dfa2064fbe6136328688db5820f9'
+
+
+def patch(raw):
+    require(hashlib.sha256(raw).hexdigest() == DIGEST, 'Unknown worker revision. No changes made.')
+    text = raw.decode()
+    def change(a,b):
+        nonlocal text
+        text = lib['replace_one'](text,a,b)
+
+    policy = Path(__file__).with_name('scheduler.py').read_text()
+    change('_SPEECH_HOLD_SECONDS = 75.0',policy+'\n_SPEECH_HOLD_SECONDS = 15.0')
+    change('self._retro_concurrency = 1','self.cloudkey = CloudKeyPolicy()')
+    change('worker_count = max(2, self.config.vision.max_concurrency + 1)',
+           'worker_count = 3  # two foreground slots, plus capacity for backfill')
+    change('speech_max_audio: float | None = None)', 'speech_max_audio: float | None = None, speech_busy=False)')
+    change('            if job.operation in _EVENT_CAPTIONS:\n                return not allow_captions',
+           '''            if speech_busy and job.operation == "speechToText":
+                return True
+            if job.operation in _EVENT_CAPTIONS:
+                return not allow_captions''')
+    change('        if not waits(self._queue[0]):','''        # Aged speech can pass normal captions. Keep interactive work first.
+        if not speech_busy and self._queue[0].priority >= 2:
+            now = time.monotonic()
+            urgent = min((j for j in self._queue if j.operation == "speechToText"
+                          and now - j.admitted_at >= 20), default=None)
+            if urgent is not None:
+                self._queue.remove(urgent)
+                heapq.heapify(self._queue)
+                return urgent
+        if not waits(self._queue[0]):''')
+    change('            # Leave excess captions queued', '''            if self.live_active >= 2:
+                return None
+            # Leave excess captions queued''')
+    change('            job = self._queue.get_runnable(', '''            job = self._queue.get_runnable(
+                speech_busy=self._active_by_category["stt"] > 0,''')
+    change('        if self.retro_active < self._retro_concurrency and not self._retro_queue.empty():',
+           '''        if self._retro_queue.empty() or self.live_active:
+            return None
+        self.cloudkey.sample()
+        if self.cloudkey.limit == 0 and not self._speech_timer:
+            self._speech_timer = asyncio.get_running_loop().call_later(3, self._end_speech_wait)
+        if self.retro_active < self.cloudkey.limit:''')
+    change('                    self._queue.task_done()','''                    self._queue.task_done()
+                    self._work_ready.set()''')
+    change('                        if delay_ms > 0:', '''                        if self.cloudkey.mode == "paced":
+                            delay_ms = max(750, delay_ms)
+                        if delay_ms > 0:''')
+    change('                raise RuntimeError("Retroactive queue is full")',
+           '                self.cloudkey.refused += 1\n                raise RuntimeError("Retroactive queue is full")')
+    change('                        self.stt_failed += 1\n                    self._record_job_failure',
+           '                        self.stt_failed += 1\n                        self.cloudkey.speech_timeouts += 1\n                    self._record_job_failure')
+    change('                    self.stt_failed += 1\n                cam_id, evt_id',
+           '''                    self.stt_failed += 1
+                    if isinstance(exc, TimeoutError) or "TimeoutError" in str(exc):
+                        self.cloudkey.speech_timeouts += 1
+                cam_id, evt_id''')
+    change('            "retroactiveQueued": retro_queued,','''            "adaptive": self.cloudkey.report(),
+            "retroactiveQueued": retro_queued,''')
+    change('        for task in self._tasks:\n            task.cancel()', '''        if self._speech_timer:
+            self._speech_timer.cancel()
+            self._speech_timer = None
+        for task in self._tasks:
+            task.cancel()''')
+    return text.encode()
+
+
+def healthy(before, current):
+    if not (current['control']['connected'] and current['search']['connected']
+            and current['worker'].get('adaptive')):
+        return False
+    if before.get('stt',{}).get('ready') and not current.get('stt',{}).get('ready'):
+        return False
+    old = before.get('aiport',{})
+    port = current.get('aiport',{})
+    if old.get('connected') and not port.get('connected'):
+        return False
+    expected = {c['deviceId'] for c in old.get('pairedCameras',[])
+                if c.get('framesAnalyzed',0) and not c.get('analyzerStalled')}
+    return expected.issubset({c['deviceId'] for c in port.get('pairedCameras',[])
+                              if c.get('framesAnalyzed',0)>=2 and not c.get('analyzerStalled')})
+
+
+def restart():
+    subprocess.run(['systemctl','restart',UNIT],check=True)
+
+
+def restore():
+    old = BACKUP.read_bytes()
+    require(WORKER.read_bytes() in (old,patch(old)), 'Worker changed. Refusing overwrite.')
+    atomic(WORKER,old,0o644)
+    restart()
+    BACKUP.unlink()
+    print('Restored original worker. Allow time for reconnection.')
+
+
+def activate():
+    require(not BACKUP.exists(), 'Already staged. Use adaptive-status or adaptive-off.')
+    before = status()
+    require(before['control']['connected'] and before['search']['connected'], 'Connect AI Key first.')
+    old = WORKER.read_bytes()
+    new = patch(old)
+    subprocess.run(['chroot',str(ROOT),'/usr/local/bin/python3','-S','-c',
+                    'import sys;compile(sys.stdin.buffer.read(),"worker.py","exec")'],input=new,check=True)
+    require(WORKER.read_bytes()==old, 'Worker changed during checks.')
+    atomic(BACKUP,old,0o600)
+    try:
+        atomic(WORKER,new,0o644)
+        print('Restarting. Checking connections, speech and previously active cameras.',flush=True)
+        restart()
+        deadline = time.monotonic()+180
+        while time.monotonic()<deadline:
+            time.sleep(5)
+            try:
+                current = status()
+            except (subprocess.CalledProcessError,ValueError):
+                continue
+            if healthy(before,current):
+                print('Adaptive scheduling enabled.')
+                return
+        raise RuntimeError('Startup checks timed out.')
+    except BaseException:
+        print('Restoring the original worker.',file=sys.stderr)
+        restore()
+        raise
+
+
+COUNTERS = ('completed','failed','retroactiveCompleted','retroactiveFailed',
+            'retroactiveImagesIndexed','retroactiveImagesSkipped','sttCompleted','sttFailed',
+            'sttEmpty','sttSegments','captionCount','captionTotalMs')
+
+
+def aggregate(s):
+    w = s['worker']
+    policy = w.get('adaptive',{})
+    cameras = s.get('aiport',{}).get('pairedCameras',[])
+    result = {k:int(w[k]) for k in COUNTERS}
+    for k in ('speechTimeouts','backfillRejected'):
+        if k in policy:
+            result[k] = int(policy[k])
+    mode = policy.get('mode')
+    return dict(counters=result,
+                mode=mode if mode in ('balanced','paced','spare-capacity','memory-pause') else 'stock',
+                connected=bool(s['control']['connected'] and s['search']['connected']),
+                queued={k:int(w[k]) for k in ('liveQueued','retroactiveQueued','sttQueued')},
+                paired=len(cameras),
+                stalledFlags=sum(bool(c.get('analyzerStalled')) for c in cameras))
+
+
+def ticks():
+    with open('/proc/stat') as f:
+        v = list(map(int,f.readline().split()[1:9]))
+    return sum(v), v[3]
+
+
+def memory():
+    with open('/proc/meminfo') as f:
+        return next(int(l.split()[1])//1024 for l in f if l.startswith('MemAvailable:'))
+
+
+def invocation():
+    v = subprocess.check_output(['systemctl','show','-p','InvocationID','--value',UNIT],text=True).strip()
+    require(v and v.strip('0'), 'Missing service invocation ID.')
+    return v
+
+
+def delta(a,b,seconds):
+    d = {k:b[k]-v for k,v in a.items()}
+    require(min(d.values())>=0,'Counters reset. Repeat the sample.')
+    speech = d['sttCompleted']+d['sttFailed']
+    d['speechFailurePercent'] = round(100*d['sttFailed']/speech,2) if speech else None
+    d['meanCaptionMs'] = round(d['captionTotalMs']/d['captionCount']) if d['captionCount'] else None
+    for k in ('retroactiveCompleted','retroactiveImagesIndexed','completed'):
+        d[k+'PerMinute'] = round(60*d[k]/seconds,3)
+    return d
+
+
+def benchmark(duration):
+    require(10<=duration<=604800,'Use 10 to 604800 seconds.')
+    identity = invocation()
+    first = aggregate(status())
+    begin = time.monotonic()
+    low = memory()
+    initial = prev = ticks()
+    peak = 0
+    samples = 0
+    print('Collecting aggregate benchmark for',duration,'seconds.',file=sys.stderr,flush=True)
+    while True:
+        remaining = begin+duration-time.monotonic()
+        if remaining<=0:
+            break
+        time.sleep(min(5,remaining))
+        last = ticks()
+        low = min(low,memory())
+        if last[0]>prev[0]:
+            peak = max(peak,100*(1-(last[1]-prev[1])/(last[0]-prev[0])))
+        prev = last
+        samples += 1
+    end = aggregate(status())
+    elapsed = time.monotonic()-begin
+    require(identity==invocation(),'Service restarted. Discarding interval.')
+    result = dict(seconds=round(elapsed,2),samples=samples,minimumAvailableMiB=low,
+                  meanNonIdlePercent=round(100*(1-(last[1]-initial[1])/(last[0]-initial[0])),2),
+                  peakNonIdlePercent=round(peak,2),
+                  changes=delta(first.pop('counters'),end.pop('counters'),elapsed),
+                  start=first,finish=end)
+    print(json.dumps(result,indent=2))
+
+
+def main(mode):
+    require(os.geteuid()==0 and not BASE.is_symlink() and BASE.stat().st_uid==0 and
+            BASE.stat().st_mode & 0o777 == 0o700 and (BASE/'ready').is_file(),'Expected installed system.')
+    if mode=='status':
+        print(json.dumps(aggregate(status()),indent=2))
+        return
+    if mode=='benchmark':
+        benchmark(int(sys.argv[2]))
+        return
+    with open('/run/ks64lab.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if mode=='enable':
+            activate()
+        elif mode=='disable' and BACKUP.is_file():
+            restore()
+        else:
+            raise ValueError('No active backup or invalid action.')
+
+
+if __name__=='__main__':
+    try:
+        main(sys.argv[1])
+    except (OSError,ValueError,KeyError,RuntimeError,subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))
+KS_SCRIPT
+echo "93e3b01da2c1f6e735084b8ffe64fc9c63a200a32f5b88998aeea25c9ab33364  $stage/adaptive.py" | sha256sum -c --status
+cat > "$stage/scheduler.py" <<'KS_SCRIPT'
+"""CloudKey scheduling policy. Inlined into the verified worker by adaptive.py."""
+import time
+from pathlib import Path
+
+
+class CloudKeyPolicy:
+    def __init__(self):
+        self.mode = "balanced"
+        self.limit = 1
+        self.next_sample = 0.0
+        self.last_cpu = None
+        self.cool_samples = 0
+        self.refused = 0
+        self.speech_timeouts = 0
+
+    def observe(self, busy, available, capped):
+        self.cool_samples = (self.cool_samples + 1 if busy < 55 and available >= 640
+                             and capped is False else 0)
+        if available < 256:
+            self.mode, self.limit = "memory-pause", 0
+        elif capped or busy >= 85 or available < 400:
+            self.mode, self.limit = "paced", 1
+        elif self.cool_samples >= 3:
+            self.mode, self.limit = "spare-capacity", 2
+        else:
+            self.mode, self.limit = "balanced", 1
+
+    def sample(self):
+        now = time.monotonic()
+        if now < self.next_sample:
+            return
+        self.next_sample = now + 2
+        try:
+            with open('/proc/stat') as f:
+                ticks = list(map(int, f.readline().split()[1:9]))
+            total, idle = sum(ticks), ticks[3]
+            previous, self.last_cpu = self.last_cpu, (total, idle)
+            busy = 100
+            if previous and total > previous[0]:
+                busy = 100 * (1 - (idle - previous[1]) / (total - previous[0]))
+            with open('/proc/meminfo') as f:
+                available = next(int(x.split()[1]) for x in f if x.startswith('MemAvailable:')) / 1024
+            freq = Path('/sys/devices/system/cpu/cpu0/cpufreq')
+            try:
+                capped = int((freq/'scaling_max_freq').read_text()) < int((freq/'cpuinfo_max_freq').read_text())
+            except (OSError, ValueError):
+                capped = None
+            self.observe(busy, available, capped)
+        except (OSError, ValueError, StopIteration, IndexError):
+            self.cool_samples = 0
+            self.mode, self.limit = "balanced", 1
+
+    def report(self):
+        return dict(mode=self.mode, backfillLimit=self.limit,
+                    backfillRejected=self.refused, speechTimeouts=self.speech_timeouts)
+KS_SCRIPT
+echo "fe7267701db8010c025c171201c2919b368460dc76b3a6b432c51853f92113b5  $stage/scheduler.py" | sha256sum -c --status
 }
 # The embedded scripts have already been verified and staged in $stage.
 confirm(){
@@ -976,7 +1286,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -987,6 +1297,7 @@ launch(){
    echo '1) AI Key status    2) Start AI Key    3) Enable startup at boot'
    echo '9) AI Port diagnostics   10) Low power   11) Stream status   12) Restore Tiny'
    echo '4) AI Port status   5) Enable AI Port  6) Disable AI Port'
+   echo "16) Adaptive on     17) Scheduler status  18) Adaptive off   19) Benchmark"
    echo "13) Enable Whisper  14) Speech status  15) Disable Whisper"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
@@ -1014,6 +1325,13 @@ launch(){
   2|start) bash "$stage/install.sh" start;;
   verify) bash "$stage/install.sh" verify;;
   3|boot) bash "$stage/enable-boot.sh";;
+  16|adaptive-enable)
+   echo 'Experimental scheduler. Restarts Keystone and briefly interrupts AI Port. Counters will reset.'
+   if confirm 'Enable adaptive scheduling?'; then python3 "$stage/adaptive.py" enable; fi;;
+  17|adaptive-status) python3 "$stage/adaptive.py" status;;
+  18|adaptive-off)
+   if confirm 'Restore original worker and restart Keystone?'; then python3 "$stage/adaptive.py" disable; fi;;
+  19|benchmark) python3 "$stage/adaptive.py" benchmark "${2:-300}";;
   13|stt-enable)
    echo "Local English Whisper Tiny INT8. Up to 30 seconds per Protect request on all eligible cameras. Restarts Keystone and briefly interrupts AI Port."
    if confirm "Enable speech transcription?"; then python3 "$stage/transcription.py" enable; fi;;

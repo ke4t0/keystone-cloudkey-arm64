@@ -14,7 +14,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -25,6 +25,7 @@ launch(){
    echo '1) AI Key status    2) Start AI Key    3) Enable startup at boot'
    echo '9) AI Port diagnostics   10) Low power   11) Stream status   12) Restore Tiny'
    echo '4) AI Port status   5) Enable AI Port  6) Disable AI Port'
+   echo "16) Adaptive on     17) Scheduler status  18) Adaptive off   19) Benchmark"
    echo "13) Enable Whisper  14) Speech status  15) Disable Whisper"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
@@ -52,6 +53,13 @@ launch(){
   2|start) bash "$stage/install.sh" start;;
   verify) bash "$stage/install.sh" verify;;
   3|boot) bash "$stage/enable-boot.sh";;
+  16|adaptive-enable)
+   echo 'Experimental scheduler. Restarts Keystone and briefly interrupts AI Port. Counters will reset.'
+   if confirm 'Enable adaptive scheduling?'; then python3 "$stage/adaptive.py" enable; fi;;
+  17|adaptive-status) python3 "$stage/adaptive.py" status;;
+  18|adaptive-off)
+   if confirm 'Restore original worker and restart Keystone?'; then python3 "$stage/adaptive.py" disable; fi;;
+  19|benchmark) python3 "$stage/adaptive.py" benchmark "${2:-300}";;
   13|stt-enable)
    echo "Local English Whisper Tiny INT8. Up to 30 seconds per Protect request on all eligible cameras. Restarts Keystone and briefly interrupts AI Port."
    if confirm "Enable speech transcription?"; then python3 "$stage/transcription.py" enable; fi;;
