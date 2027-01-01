@@ -131,3 +131,29 @@ The experimental scheduler is opt-in. Enabling or restoring it restarts Keystone
 - Up to two foreground jobs can run, with one speech job at a time. Speech can overlap captions after a shorter hold and gains priority over ordinary captions after 20 seconds. Interactive requests retain priority.
 - New historical batches wait for foreground work to clear. Sustained live traffic can delay them indefinitely. Protect must send the jobs. This option cannot trigger a backfill.
 - The scheduler normally admits one historical batch. Three consecutive samples below 55% non-idle with at least 640 MiB available and no detected CPU frequency cap allow two. High load, a cap or less than 400 MiB available slows admission. Below 256 MiB new historical work pauses. Status shows the most recent backfill decision. CPU limits and thermal protections stay unchanged.
+
+## Plate recognition
+
+Use one CloudKey for the comparison. Keep the same camera, settings and similar lighting. The launcher offers these options on an existing installation.
+
+| Menu | Command | Action |
+| --- | --- | --- |
+| 24 | `lpr-monitor` | Add detailed counters using the current OCR model and plate formats. |
+| 21 | `lpr-status` | Read aggregate counts. Works with stock LPR too. |
+| 20 | `lpr-enable` | Download and checksum [CCT S V2](https://github.com/ankandrew/fast-plate-ocr) (5.3 MB) and switch OCR. |
+| 23 | `lpr-au` | Use Australian format hints in place of the configured formats. Can be enabled independently. |
+| 22 | `lpr-off` | Restore the original three modules, removing all LPR options and counters. Keep the model for reuse. |
+
+Options 20 and 23 each include counters and preserve the other option. Changes restart Keystone, briefly interrupt streams and reset counters. Option 21 only reads status. Choose 22 before starting a new baseline, changing the scheduler or low-power profile, or upgrading. The launcher leaves YAML, detector, thresholds, thread counts and frame limits alone.
+
+1. Choose 24. Once cameras reconnect, let several known vehicles pass and check 21. Run `bash run.sh benchmark 600 > before.json` for a timed sample.
+2. Choose 20 and repeat the sample with `after.json`. Check actual reads against recorded footage. Compare correct reads per readable vehicle, false positives, caption latency and available memory. The same plate may appear in multiple frames.
+3. Test 23 separately. Examples include 123 ABC, 123 A4B, 123 AB4, ABC 123 and shorter personalised layouts. These are hints, not a registration validator. Keystone can resolve a single ambiguous character such as O/0, I/1, B/8 or S/5 when OCR alternatives or other frames support it. A conflicting region prediction can prevent correction. Other layouts remain eligible.
+
+### Reading the counters
+
+- `sources.aiKey` covers event frames and `sources.aiPort` covers live plate scans. `candidates` counts boxes returned after detector scoring and initial suppression. `small`, `aspect`, `overlay` and `duplicate` count subsequent filters. `ocrInputs` counts retained boxes once each.
+- `invalidLength` means no candidate sequence fit the length limits. `invalidText` covers other empty OCR results. `lowConfidence` counts reads below threshold. `accepted` counts frame reads before tracking or event aggregation. Check `frameErrors` for interrupted processing.
+- AI Port records standalone `zoneRejected` and vehicle `trackRejected` separately. AI Key counts `stationarySuppressed` plates and events excluded from delivery (`ineligible`, `noImages`). Upload attempts, successes and failures count callbacks containing LPR data. A successful callback does not confirm the displayed text. A cancelled callback can leave an unmatched attempt.
+
+The launcher backs up verified original modules to a private file under /data/keystone-arm64. It checks connections, OCR readiness and previously active cameras, allowing up to three minutes. Failed activation attempts to restore the previous state. If interrupted, use 22 to recover. Unexpected source edits block restoration. Check 21 again after reconnection. Keep backups and raw logs private.

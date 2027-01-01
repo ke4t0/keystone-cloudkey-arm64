@@ -82,8 +82,11 @@ def patch(raw):
 
 
 def healthy(before, current):
-    if not (current['control']['connected'] and current['search']['connected']
-            and current['worker'].get('adaptive')):
+    return bool(current['worker'].get('adaptive')) and connections_ready(before,current)
+
+
+def connections_ready(before, current):
+    if not (current['control']['connected'] and current['search']['connected']):
         return False
     if before.get('stt',{}).get('ready') and not current.get('stt',{}).get('ready'):
         return False
@@ -154,8 +157,22 @@ def aggregate(s):
     for k in ('speechTimeouts','backfillRejected'):
         if k in policy:
             result[k] = int(policy[k])
+    lpr = s.get('lpr') or {}
+    diag = lpr.get('plateDiagnostics') or {}
+    for k in ('framesScanned','platesDetected','platesRecognized','aiKeyEvents','aiKeyPlates','aiKeyUploads'):
+        if k in lpr:
+            result['lpr.'+k] = int(lpr[k])
+    if diag:
+        from plate_patch import EVENTS, STAGES
+        for source in ('aiKey','aiPort'):
+            for key in STAGES:
+                result['lpr.'+source+'.'+key] = int(diag['sources'][source][key])
+        for key in EVENTS:
+            result['lpr.events.'+key] = int(diag['events'][key])
     mode = policy.get('mode')
     return dict(counters=result,
+                lprProfile=dict(enhanced=bool(diag.get('enhanced')),australian=bool(diag.get('australian')),
+                                diagnostics=bool(diag)),
                 mode=mode if mode in ('balanced','paced','spare-capacity','memory-pause') else 'stock',
                 connected=bool(s['control']['connected'] and s['search']['connected']),
                 queued={k:int(w[k]) for k in ('liveQueued','retroactiveQueued','sttQueued')},

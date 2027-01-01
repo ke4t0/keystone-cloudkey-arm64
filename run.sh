@@ -1044,8 +1044,11 @@ def patch(raw):
 
 
 def healthy(before, current):
-    if not (current['control']['connected'] and current['search']['connected']
-            and current['worker'].get('adaptive')):
+    return bool(current['worker'].get('adaptive')) and connections_ready(before,current)
+
+
+def connections_ready(before, current):
+    if not (current['control']['connected'] and current['search']['connected']):
         return False
     if before.get('stt',{}).get('ready') and not current.get('stt',{}).get('ready'):
         return False
@@ -1116,8 +1119,22 @@ def aggregate(s):
     for k in ('speechTimeouts','backfillRejected'):
         if k in policy:
             result[k] = int(policy[k])
+    lpr = s.get('lpr') or {}
+    diag = lpr.get('plateDiagnostics') or {}
+    for k in ('framesScanned','platesDetected','platesRecognized','aiKeyEvents','aiKeyPlates','aiKeyUploads'):
+        if k in lpr:
+            result['lpr.'+k] = int(lpr[k])
+    if diag:
+        from plate_patch import EVENTS, STAGES
+        for source in ('aiKey','aiPort'):
+            for key in STAGES:
+                result['lpr.'+source+'.'+key] = int(diag['sources'][source][key])
+        for key in EVENTS:
+            result['lpr.events.'+key] = int(diag['events'][key])
     mode = policy.get('mode')
     return dict(counters=result,
+                lprProfile=dict(enhanced=bool(diag.get('enhanced')),australian=bool(diag.get('australian')),
+                                diagnostics=bool(diag)),
                 mode=mode if mode in ('balanced','paced','spare-capacity','memory-pause') else 'stock',
                 connected=bool(s['control']['connected'] and s['search']['connected']),
                 queued={k:int(w[k]) for k in ('liveQueued','retroactiveQueued','sttQueued')},
@@ -1210,7 +1227,7 @@ if __name__=='__main__':
     except (OSError,ValueError,KeyError,RuntimeError,subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))
 KS_SCRIPT
-echo "93e3b01da2c1f6e735084b8ffe64fc9c63a200a32f5b88998aeea25c9ab33364  $stage/adaptive.py" | sha256sum -c --status
+echo "d692faf7efac209b76172a9b9e7d15869678c62aac7b2dd7ce3a39a1a922fe77  $stage/adaptive.py" | sha256sum -c --status
 cat > "$stage/scheduler.py" <<'KS_SCRIPT'
 """CloudKey scheduling policy. Inlined into the verified worker by adaptive.py."""
 import time
@@ -1269,6 +1286,311 @@ class CloudKeyPolicy:
                     backfillRejected=self.refused, speechTimeouts=self.speech_timeouts)
 KS_SCRIPT
 echo "fe7267701db8010c025c171201c2919b368460dc76b3a6b432c51853f92113b5  $stage/scheduler.py" | sha256sum -c --status
+cat > "$stage/plates.py" <<'KS_SCRIPT'
+"""Private aggregate diagnostics and reversible CloudKey LPR options."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import time
+
+import adaptive as host
+from plate_patch import HASHES, patch
+
+BASE, ROOT, atomic, require = host.BASE, host.ROOT, host.atomic, host.require
+SITE = host.WORKER.parent
+BACKUP = BASE / 'lpr-original.json'
+MODEL = ROOT / 'data/state/models/lpr/cct_s_v2_global.onnx'
+URL = 'https://github.com/ankandrew/fast-plate-ocr/releases/download/arg-plates/cct_s_v2_global.onnx'
+DIGEST = '384bbbd2cea3ef54761d3df70822ef3a349ee1a112aeafddbe0e3ba06bc6e47b'
+
+
+def install_model():
+    require(MODEL.parent.resolve()==MODEL.parent and MODEL.parent.is_dir() and
+            not MODEL.is_symlink(), 'Unexpected LPR model path.')
+    if MODEL.exists():
+        require(MODEL.is_file() and MODEL.stat().st_size==5262230 and
+                hashlib.sha256(MODEL.read_bytes()).hexdigest()==DIGEST,'Existing OCR model differs.')
+        return
+    with tempfile.TemporaryDirectory(dir=BASE) as tmp:
+        dest = Path(tmp)/'model'
+        subprocess.run(['curl','--proto','=https','-fsSL','--retry','3','--max-time','240',
+                        '--max-filesize','5262230','-o',str(dest),URL],check=True)
+        data = dest.read_bytes()
+        require(hashlib.sha256(data).hexdigest()==DIGEST,'OCR checksum mismatch.')
+        atomic(MODEL,data,0o644)
+
+
+def snapshot():
+    require(SITE.resolve()==SITE and all(not (SITE/(k+'.py')).is_symlink() for k in HASHES),
+            'Unexpected source path.')
+    return {k:(SITE/(k+'.py')).read_bytes().decode() for k in HASHES}
+
+
+def apply_files(target, current):
+    require(snapshot()==current,'Files changed during preflight.')
+    for k in HASHES:
+        if current[k]!=target[k]:
+            atomic(SITE/(k+'.py'),target[k].encode(),0o644)
+
+
+def report(s):
+    lpr = s['lpr']
+    port = s.get('aiport',{})
+    output = {k:lpr.get(k) for k in ('ready','framesScanned','platesDetected','platesRecognized',
+                'aiKeyEvents','aiKeyPlates','aiKeyUploads','lastInferMs','plateDiagnostics')}
+    output['ocrModel'] = str(lpr.get('ocr','')).split(' ')[0]
+    output['aiPortRecorded'] = port.get('totalPlates',0)
+    output['hasError'] = bool(lpr.get('lastError'))
+    print(json.dumps(output,indent=2))
+    if not lpr.get('plateDiagnostics'):
+        print('Detailed counters inactive. Use lpr-monitor for a baseline.',file=sys.stderr)
+
+
+def healthy(before, current, flags):
+    lpr = current.get('lpr',{})
+    diag = lpr.get('plateDiagnostics') or {}
+    return (lpr.get('ready') and not lpr.get('lastError') and
+            lpr.get('ocrProvider')=='CPUExecutionProvider' and
+            (diag.get('enhanced'),diag.get('australian'))==flags and
+            (not flags[0] or lpr.get('ocr','').startswith('cct_s_v2 ')) and
+            (not before.get('worker',{}).get('adaptive') or current.get('worker',{}).get('adaptive')) and
+            host.connections_ready(before,current))
+
+
+def variants(original):
+    return {(enhanced,au):patch(original,enhanced,au)
+            for enhanced in (False,True) for au in (False,True)}
+
+
+def change(mode):
+    require(not BACKUP.is_symlink(),'Unexpected backup path.')
+    existing = BACKUP.exists()
+    current = snapshot()
+    original = json.loads(BACKUP.read_bytes()) if existing else current
+    require(set(original)==set(HASHES),'Invalid backup.')
+    choices = variants(original)
+    if mode=='off':
+        require(existing,'No LPR backup found.')
+        for k in HASHES:
+            require(current[k] in [v[k] for v in [original,*choices.values()]],
+                    'Unexpected edits in '+k+'.py. Refusing to overwrite.')
+        apply_files(original,current)
+        host.restart()
+        BACKUP.unlink()
+        print('Original sources restored. Allow time for reconnection. OCR model retained.')
+        return
+    flags = next((key for key,value in choices.items() if value==current),None)
+    require(not existing or flags is not None,'Unexpected or partial changes. Check lpr-off first.')
+    enhanced,au = flags or (False,False)
+    if mode=='enable':
+        enhanced=True
+    elif mode=='au':
+        au=True
+    elif mode=='monitor':
+        require(not existing or flags==(False,False),'Restore with lpr-off before a fresh baseline.')
+    else:
+        raise ValueError('Unknown mode.')
+    target = choices[enhanced,au]
+    before = host.status()
+    require(before['control']['connected'] and before['search']['connected'] and before['lpr']['ready'],
+            'Connect AI Key, search and LPR first.')
+    if current==target:
+        require(healthy(before,before,(enhanced,au)), 'Files staged but service not ready. Check status.')
+        print('Already enabled. No restart.')
+        return
+    if enhanced:
+        install_model()
+    for k,data in target.items():
+        subprocess.run(['chroot',str(ROOT),'/usr/local/bin/python3','-S','-c',
+                        'import sys;compile(sys.stdin.buffer.read(),"module","exec")'],
+                        input=data.encode(),check=True)
+    require(snapshot()==current,'Sources changed during checks.')
+    if not existing:
+        atomic(BACKUP,json.dumps(original).encode(),0o600)
+    try:
+        apply_files(target,current)
+        print('Restarting Keystone and checking active cameras, LPR and connections.',flush=True)
+        host.restart()
+        deadline=time.monotonic()+180
+        while time.monotonic()<deadline:
+            time.sleep(5)
+            try:
+                after=host.status()
+                if healthy(before,after,(enhanced,au)):
+                    report(after)
+                    return
+            except (ValueError,KeyError,subprocess.CalledProcessError):
+                continue
+        raise RuntimeError('LPR startup checks timed out.')
+    except BaseException:
+        partial=snapshot()
+        require(all(partial[k] in (current[k],target[k]) for k in HASHES),
+                'Unexpected source edits. Automatic restore refused.')
+        apply_files(current,partial)
+        host.restart()
+        if not existing:
+            BACKUP.unlink()
+        print('Reverted the attempted change. Check lpr-status after startup.',file=sys.stderr)
+        raise
+
+
+def main(mode):
+    require(os.geteuid()==0 and not BASE.is_symlink() and BASE.stat().st_uid==0 and
+            BASE.stat().st_mode & 0o777==0o700 and (BASE/'ready').is_file(),'Expected installed system.')
+    if mode=='status':
+        report(host.status())
+        return
+    with open('/run/ks64lab.lock','a') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+        change(mode)
+
+
+if __name__=='__main__':
+    try:
+        main(sys.argv[1])
+    except (ValueError,KeyError,OSError,RuntimeError,subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))
+KS_SCRIPT
+echo "290076090dc39af26a90fe51277de24921689e6b5d216a5cc1c6b3a39b967e99  $stage/plates.py" | sha256sum -c --status
+cat > "$stage/plate_patch.py" <<'KS_SCRIPT'
+"""Targeted edits to the pinned Keystone sources. No model weights or event data."""
+import hashlib
+
+HASHES = {
+    'lpr': {'4260cdc5ef2c74ccbc17d6d015d06ef7e6c56eaa312d030d174318e424d31620'},
+    'worker': {'ab5974ac65c086c455bff722b02c2a2c76a3dfa2064fbe6136328688db5820f9',
+               'dad0dc9494b2342a5ce0ff9f2677d1d641bec0e5fd7eeb4e0eeff403a7eeac83'},
+    'aiport': {'9872e67cc22ae72b8f7f00537a2148f8e49bd7a6976c9de5642f724924ce82a9',
+               '524ab9d0dde6fc8950b9ac9eb492e682be46b2fc03517ab10b274a616b66220d'}
+}
+AU = '''    # Optional AU hints. Incomplete layouts always require supporting OCR evidence.
+    "au": PlateFormat(
+        key="au", regions=frozenset({"Australia"}),
+        patterns=(
+            re.compile(r"[0-9]{3}(?:[A-Z]{3}|[A-Z][0-9][A-Z]|[A-Z]{2}[0-9])"),
+            re.compile(r"[A-Z]{3}[0-9]{3}|[A-Z]{2}[0-9]{2}[A-Z]{2}"),
+            re.compile(r"[A-Z]{2}[0-9]{3}|[A-Z]{3}[0-9]{2}"),
+        ), complete=False,
+    ),
+'''
+STAGES = ('frames candidates small aspect overlay duplicate ocrInputs invalidLength '
+          'invalidText lowConfidence accepted frameErrors').split()
+EVENTS = ('zoneRejected trackRejected stationarySuppressed ineligible noImages '
+          'uploadAttempts uploadFailed uploadSucceeded').split()
+
+
+def patch(original, enhanced, au):
+    result = dict(original)
+    for key, hashes in HASHES.items():
+        if hashlib.sha256(original[key].encode()).hexdigest() not in hashes:
+            raise ValueError('Unsupported '+key+'.py. Original source or supported add-on required.')
+
+    def edit(name, old, new):
+        if result[name].count(old)!=1:
+            raise ValueError('Unexpected patch location in '+name+" "+repr(old[:50]))
+        result[name]=result[name].replace(old,new)
+
+    def l(old,new):
+        edit('lpr',old,new)
+
+    l('    # Common US serial layouts.',AU+'    # Common US serial layouts.')
+    if enhanced:
+        l('normalize_ocr_model(getattr(config, "ocr_model", DEFAULT_OCR_MODEL))','"cct_s_v2"')
+    if au:
+        l('getattr(config, "plate_formats", DEFAULT_PLATE_FORMATS)','["au"]')
+    l('        self.plates_detected = 0',f'''        self.ks_counts = {{k: 0 for k in {EVENTS!r}}}
+        self.ks_sources = {{s: {{k: 0 for k in {STAGES!r}}} for s in ("aiKey","aiPort")}}
+        self.plates_detected = 0''')
+    l('            "platesDetected": self.plates_detected,',f'''            "plateDiagnostics": {{
+                "enhanced": {enhanced!r}, "australian": {au!r},
+                "sources": {{s: dict(counts) for s,counts in self.ks_sources.items()}},
+                "events": dict(self.ks_counts),
+                "limits": {{k: getattr(self.config, k) for k in ("threads","min_det_score",
+                    "min_plate_px","min_ocr_confidence","max_frames")}},
+            }},
+            "platesDetected": self.plates_detected,''')
+    sig='    ) -> list[PlateDetection]:\n        """Detect + read plates inside'
+    l(sig,'        ks_source: str = "aiPort",\n'+sig)
+    l('        fw, fh = frame.size','''        counts = self.ks_sources[ks_source]
+        counts["frames"] += 1
+        fw, fh = frame.size''')
+    l('                    vehicle_tracker_ids=[tid for tid, _box in todo],','''                    ks_source="aiKey",
+                    vehicle_tracker_ids=[tid for tid, _box in todo],''')
+    l('                LOG.debug("LPR frame failed: %s", exc)','''                self.ks_sources["aiKey"]["frameErrors"] += 1
+                LOG.debug("LPR frame failed: %s", exc)''')
+    l('                if min(pw, ph) < int(self.config.min_plate_px) or not _MIN_ASPECT <= pw / ph <= _MAX_ASPECT:', '''                counts["candidates"] += 1
+                if min(pw, ph) < int(self.config.min_plate_px):
+                    counts["small"] += 1
+                    continue
+                if not _MIN_ASPECT <= pw / ph <= _MAX_ASPECT:
+                    counts["aspect"] += 1''')
+    l('norm[1] >= 1.0 - _OVERLAY_BAND:', '''norm[1] >= 1.0 - _OVERLAY_BAND:
+                    counts["overlay"] += 1''')
+    l('        self.plates_detected += len(found)', '''        counts["ocrInputs"] += len(found)
+        self.plates_detected += len(found)''')
+    l('                if dup is not None:', '''                if dup is not None:
+                    counts["duplicate"] += 1''')
+    l('    max_chars: int = 10,\n) -> list[tuple[str, float]]:', '''    max_chars: int = 10,
+    length_check: list[bool] | None = None,
+) -> list[tuple[str, float]]:''')
+    l('    merged: dict[str, float] = {}', '''    if length_check is not None:
+        length_check.append(any(min_chars <= len(seq.replace(OCR_PAD_CHAR, "")) <= max_chars
+                                for _, seq in beams))
+    merged: dict[str, float] = {}''')
+    l('        batch_reads = self._ocr(crops + enhanced)', '''        lengths = []
+        batch_reads = self._ocr(crops + enhanced, lengths)
+        for j, idx in enumerate(small):
+            lengths[idx] |= lengths[len(crops)+j]''')
+    l('def _ocr(self, crops: list[Image.Image])','def _ocr(self, crops: list[Image.Image], lengths=None)')
+    l('                min_chars=int(self.config.min_plate_chars),','''                length_check=lengths,
+                min_chars=int(self.config.min_plate_chars),''')
+    l('        for (norm, score, tid), crop, read in zip(found, crops, reads, strict=True):',
+      '        for i, ((norm, score, tid), crop, read) in enumerate(zip(found, crops, reads, strict=True)):')
+    l('            if not cands or cands[0][1] < float(self.config.min_ocr_confidence):','''            if not cands:
+                counts["invalidText" if lengths[i] else "invalidLength"] += 1
+                continue
+            if cands[0][1] < float(self.config.min_ocr_confidence):
+                counts["lowConfidence"] += 1''')
+    l('        self.plates_recognized += len(out)','''        counts["accepted"] += len(out)
+        self.plates_recognized += len(out)''')
+    edit('aiport','            self.lpr.last_error = f"{type(exc).__name__}: {exc}"','''            self.lpr.ks_sources["aiPort"]["frameErrors"] += 1
+            self.lpr.last_error = f"{type(exc).__name__}: {exc}"''')
+    edit('aiport','                                            await self._record_plate(cam, plate)','''                                            await self._record_plate(cam, plate)
+                                        else:
+                                            self.lpr.ks_counts["zoneRejected"] += 1''')
+    edit('aiport','                await self._record_plate(cam, chosen)','''                await self._record_plate(cam, chosen)
+            else:
+                self.lpr.ks_counts["trackRejected"] += 1''')
+    edit('worker','            self.lpr_plates += len(plate_result.plates)','''            self.lpr.ks_counts["stationarySuppressed"] += len(plate_result.suppressed_plates)
+            self.lpr_plates += len(plate_result.plates)''')
+    old='''        delivered = await self._deliver_event_caption(
+            job, self._post_caption(job, ram_payload, animal_results, snapshot_images, extra_parts)
+        )'''
+    edit('worker',old,'''        plate_stats = self.lpr.ks_counts if self.lpr is not None else None
+        sending_plate = plate_stats is not None and "lpr" in extra_parts
+        if sending_plate:
+            plate_stats["uploadAttempts"] += 1
+        elif plate_stats is not None and plate_result and plate_result.plates:
+            eligible = self.config.lpr.native_protect and self._can_record_plates(body)
+            plate_stats["noImages" if eligible else "ineligible"] += 1
+        try:
+            delivered = await self._deliver_event_caption(
+                job, self._post_caption(job, ram_payload, animal_results, snapshot_images, extra_parts)
+            )
+        except Exception:
+            if sending_plate:
+                plate_stats["uploadFailed"] += 1
+            raise
+        if sending_plate:
+            plate_stats["uploadSucceeded" if delivered else "uploadFailed"] += 1''')
+    return result
+KS_SCRIPT
+echo "9a936f2d5a7c8ac9d2abeac9595223c33b02b72bd48b11b28d71ae8c20ae7a79  $stage/plate_patch.py" | sha256sum -c --status
 }
 # The embedded scripts have already been verified and staged in $stage.
 confirm(){
@@ -1286,7 +1608,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -1299,12 +1621,30 @@ launch(){
    echo '4) AI Port status   5) Enable AI Port  6) Disable AI Port'
    echo "16) Adaptive on     17) Scheduler status  18) Adaptive off   19) Benchmark"
    echo "13) Enable Whisper  14) Speech status  15) Disable Whisper"
+   echo "20) Enhanced LPR    21) LPR diagnostics   22) Restore LPR"
+   echo "23) Australian plate hints   24) Baseline LPR counters"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
   read -r -p 'Selection (Enter to quit): ' choice </dev/tty
  fi
+ if [[ -e $base/lpr-original.json ]]; then
+  case $choice in
+   10|12|16|18|low-power|low-power-off|adaptive-enable|adaptive-off)
+    echo 'Restore LPR with option 22 before changing the scheduler or low-power mode.' >&2
+    return 1;;
+  esac
+ fi
  case $choice in
+  20|lpr-enable)
+   if confirm 'Enable CCT S V2 and counters? Downloads 5.3 MB and restarts Keystone.'; then python3 -B "$stage/plates.py" enable; fi;;
+  21|lpr-status) python3 -B "$stage/plates.py" status;;
+  22|lpr-off)
+   if confirm 'Restore all original LPR sources and restart Keystone?'; then python3 -B "$stage/plates.py" off; fi;;
+  23|lpr-au)
+   if confirm 'Use Australian plate hints and counters? Restarts Keystone.'; then python3 -B "$stage/plates.py" au; fi;;
+  24|lpr-monitor)
+   if confirm 'Enable counters only and restart Keystone?'; then python3 -B "$stage/plates.py" monitor; fi;;
   ''|q) return 0;;
   7|check) bash "$stage/install.sh" check;;
   8|install)

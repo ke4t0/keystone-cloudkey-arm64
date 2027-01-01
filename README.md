@@ -38,13 +38,15 @@ Run the launcher again whenever you want to change a setting. Enabling or restor
 | English transcription | **13** Enable · **14** Status · **15** Disable | Whisper processes up to 30 seconds per request locally. Check microphone permissions first. |
 | Adaptive scheduling | **16** Enable · **17** Status · **18** Disable | Prioritises live work. Protect must supply historical jobs. |
 | Benchmark | **19** Sample for five minutes | Keep the session open. Compare similar workloads. |
+| Plate recognition | **20** Enhanced OCR · **21** Diagnostics · **22** Restore | Start with **24** for baseline counters. Compare results before and after **20**. |
+| Australian plates | **23** Enable format hints | Optional. Keeps custom plates eligible. [LPR guide](GUIDE.md#plate-recognition) |
 
 **Test status.** Live indexing, Find Anything, AI Port detections and speech segments have been observed on hardware. The add-ons are experimental. Scheduling gains, continuous recording, face matching, ReID and plate recognition accuracy still need validation.
 
 ## Recovery and privacy
 
 - If an update stops automatic startup, check **1**, start with **2** if needed, then select **3** to register boot startup again.
-- Undo enabled options in reverse order. Disable transcription before changing low-power mode or AI Port. Restore Tiny before removing AI Port.
+- Restore LPR with **22** before changing low-power mode or adaptive scheduling. Undo other options in reverse order. Disable transcription before changing low-power mode or AI Port. Restore Tiny before removing AI Port.
 - Keep backups, logs, transcripts and device details private. See the [guide](GUIDE.md) for manual installation, diagnostics, rollback, credits and licences.
 
 ## Credits

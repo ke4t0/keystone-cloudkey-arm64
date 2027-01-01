@@ -49,3 +49,17 @@ with tempfile.TemporaryDirectory() as tmp:
             raise AssertionError()
         assert a.WORKER.read_bytes()==b'original' and not a.BACKUP.exists()
 print('Adaptive checks passed.')
+
+from plate_patch import EVENTS, STAGES
+diag=dict(enhanced=True,australian=False,events=dict.fromkeys(EVENTS,0),
+          sources={k:dict.fromkeys(STAGES,0) for k in ('aiKey','aiPort')})
+sample=dict(s,lpr=dict(plateDiagnostics=diag,aiKeyUploads=0,lastError='private'))
+first=a.aggregate(sample)
+diag['sources']['aiKey']['small']=3
+diag['sources']['aiPort']['accepted']=1
+diag['events']['uploadSucceeded']=1
+last=a.aggregate(sample)
+changes=a.delta(first['counters'],last['counters'],10)
+assert changes['lpr.aiKey.small']==3 and changes['lpr.aiPort.accepted']==1
+assert changes['lpr.events.uploadSucceeded']==1 and 'private' not in json.dumps(last)
+print('LPR interval checks passed.')
