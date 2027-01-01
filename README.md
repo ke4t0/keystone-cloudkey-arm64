@@ -40,6 +40,7 @@ Run the launcher again whenever you want to change a setting. Enabling or restor
 | Benchmark | **19** Sample for five minutes | Keep the session open. Compare similar workloads. |
 | Plate recognition | **20** Enhanced OCR · **21** Diagnostics · **22** Restore | Start with **24** for baseline counters. Compare results before and after **20**. |
 | Australian plates | **23** Enable format hints | Optional. Keeps custom plates eligible. [LPR guide](GUIDE.md#plate-recognition) |
+| Live dashboard | **25** Read-only status | Shows memory, CPU frequency ceiling, queues, camera counters and LPR results every five seconds. Exit with Ctrl+C. |
 
 **Test status.** Live indexing, Find Anything, AI Port detections and speech segments have been observed on hardware. The add-ons are experimental. Scheduling gains, continuous recording, face matching, ReID and plate recognition accuracy still need validation.
 

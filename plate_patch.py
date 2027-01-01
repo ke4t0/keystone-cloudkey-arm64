@@ -3,7 +3,8 @@ import hashlib
 
 HASHES = {
     'lpr': {'4260cdc5ef2c74ccbc17d6d015d06ef7e6c56eaa312d030d174318e424d31620'},
-    'worker': {'ab5974ac65c086c455bff722b02c2a2c76a3dfa2064fbe6136328688db5820f9',
+    'worker': {'1e03e881806d1509b5a9bef9a8f8dbcb2949d4662004bc3aa46d4c81013e4f26',
+               'ab5974ac65c086c455bff722b02c2a2c76a3dfa2064fbe6136328688db5820f9',
                'dad0dc9494b2342a5ce0ff9f2677d1d641bec0e5fd7eeb4e0eeff403a7eeac83'},
     'aiport': {'9872e67cc22ae72b8f7f00537a2148f8e49bd7a6976c9de5642f724924ce82a9',
                '524ab9d0dde6fc8950b9ac9eb492e682be46b2fc03517ab10b274a616b66220d'}
@@ -20,11 +21,13 @@ AU = '''    # Optional AU hints. Incomplete layouts always require supporting OC
 '''
 STAGES = ('frames candidates small aspect overlay duplicate ocrInputs invalidLength '
           'invalidText lowConfidence accepted frameErrors').split()
+BASE_STAGES = STAGES.copy()
+STAGES += ['below50','score50to55','score55to60','score60to65','score65plus']
 EVENTS = ('zoneRejected trackRejected stationarySuppressed ineligible noImages '
           'uploadAttempts uploadFailed uploadSucceeded').split()
 
 
-def patch(original, enhanced, au):
+def patch(original, enhanced, au, *, legacy=False):
     result = dict(original)
     for key, hashes in HASHES.items():
         if hashlib.sha256(original[key].encode()).hexdigest() not in hashes:
@@ -44,7 +47,7 @@ def patch(original, enhanced, au):
     if au:
         l('getattr(config, "plate_formats", DEFAULT_PLATE_FORMATS)','["au"]')
     l('        self.plates_detected = 0',f'''        self.ks_counts = {{k: 0 for k in {EVENTS!r}}}
-        self.ks_sources = {{s: {{k: 0 for k in {STAGES!r}}} for s in ("aiKey","aiPort")}}
+        self.ks_sources = {{s: {{k: 0 for k in {(BASE_STAGES if legacy else STAGES)!r}}} for s in ("aiKey","aiPort")}}
         self.plates_detected = 0''')
     l('            "platesDetected": self.plates_detected,',f'''            "plateDiagnostics": {{
                 "enhanced": {enhanced!r}, "australian": {au!r},
@@ -128,4 +131,11 @@ def patch(original, enhanced, au):
             raise
         if sending_plate:
             plate_stats["uploadSucceeded" if delivered else "uploadFailed"] += 1''')
+    if not legacy:
+        old = "            if cands[0][1] < float(self.config.min_ocr_confidence):"
+        l(old, """            score_band = float(cands[0][1])
+            counts["below50" if score_band < .50 else "score50to55" if score_band < .55
+                   else "score55to60" if score_band < .60 else "score60to65" if score_band < .65
+                   else "score65plus"] += 1
+""" + old)
     return result

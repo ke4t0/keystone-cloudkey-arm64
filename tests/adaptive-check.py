@@ -63,3 +63,23 @@ changes=a.delta(first['counters'],last['counters'],10)
 assert changes['lpr.aiKey.small']==3 and changes['lpr.aiPort.accepted']==1
 assert changes['lpr.events.uploadSucceeded']==1 and 'private' not in json.dumps(last)
 print('LPR interval checks passed.')
+
+from types import SimpleNamespace
+import dashboard
+p=CloudKeyPolicy()
+def holds(priority,age,remaining):
+    with patch.object(a.time,'monotonic',return_value=100):
+        return p.defer_second(SimpleNamespace(priority=priority,deadline=100+remaining,admitted_at=100-age))
+p.observe(25,800,False)
+assert not holds(2,0,100)
+for conditions in [(25,800,True),(95,800,False),(40,380,False)]:
+    p.observe(*conditions)
+    assert holds(2,2,100) and not holds(2,4,100)
+    assert not holds(0,0,100) and not holds(3,0,20)
+p.observe(55,200,False)
+assert holds(2,8,100) and not holds(2,10,100)
+out=io.StringIO()
+with contextlib.redirect_stdout(out):
+    dashboard.show(sample)
+assert 'private' not in out.getvalue() and 'Confidence' in out.getvalue()
+print('Dashboard and live scheduling checks passed.')

@@ -1007,7 +1007,12 @@ def patch(raw):
                 heapq.heapify(self._queue)
                 return urgent
         if not waits(self._queue[0]):''')
-    change('            # Leave excess captions queued', '''            if self.live_active >= 2:
+    change('            # Leave excess captions queued', '''            self.cloudkey.sample()
+            if self.live_active == 1 and self.cloudkey.defer_second(self._queue._queue[0]):
+                if not self._speech_timer:
+                    self._speech_timer = asyncio.get_running_loop().call_later(1, self._end_speech_wait)
+                return None
+            if self.live_active >= 2:
                 return None
             # Leave excess captions queued''')
     change('            job = self._queue.get_runnable(', '''            job = self._queue.get_runnable(
@@ -1068,7 +1073,10 @@ def restart():
 
 def restore():
     old = BACKUP.read_bytes()
-    require(WORKER.read_bytes() in (old,patch(old)), 'Worker changed. Refusing overwrite.')
+    current = WORKER.read_bytes()
+    require(current in (old,patch(old)) or hashlib.sha256(current).hexdigest() ==
+            'dad0dc9494b2342a5ce0ff9f2677d1d641bec0e5fd7eeb4e0eeff403a7eeac83',
+            'Worker changed. Refusing overwrite.')
     atomic(WORKER,old,0o644)
     restart()
     BACKUP.unlink()
@@ -1116,7 +1124,7 @@ def aggregate(s):
     policy = w.get('adaptive',{})
     cameras = s.get('aiport',{}).get('pairedCameras',[])
     result = {k:int(w[k]) for k in COUNTERS}
-    for k in ('speechTimeouts','backfillRejected'):
+    for k in ('speechTimeouts','backfillRejected','liveHolds'):
         if k in policy:
             result[k] = int(policy[k])
     lpr = s.get('lpr') or {}
@@ -1128,7 +1136,8 @@ def aggregate(s):
         from plate_patch import EVENTS, STAGES
         for source in ('aiKey','aiPort'):
             for key in STAGES:
-                result['lpr.'+source+'.'+key] = int(diag['sources'][source][key])
+                if key in diag['sources'][source]:
+                    result['lpr.'+source+'.'+key] = int(diag['sources'][source][key])
         for key in EVENTS:
             result['lpr.events.'+key] = int(diag['events'][key])
     mode = policy.get('mode')
@@ -1227,7 +1236,7 @@ if __name__=='__main__':
     except (OSError,ValueError,KeyError,RuntimeError,subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))
 KS_SCRIPT
-echo "d692faf7efac209b76172a9b9e7d15869678c62aac7b2dd7ce3a39a1a922fe77  $stage/adaptive.py" | sha256sum -c --status
+echo "c31d6f229dc5d96ffd6725b4e462c7d9053c8ca58f8d5fe8b82f881fcb4b2797  $stage/adaptive.py" | sha256sum -c --status
 cat > "$stage/scheduler.py" <<'KS_SCRIPT'
 """CloudKey scheduling policy. Inlined into the verified worker by adaptive.py."""
 import time
@@ -1242,9 +1251,11 @@ class CloudKeyPolicy:
         self.last_cpu = None
         self.cool_samples = 0
         self.refused = 0
+        self.live_holds = self.delay = 0
         self.speech_timeouts = 0
 
     def observe(self, busy, available, capped):
+        self.delay = 10 if available < 256 else 4 if (capped or busy >= 90 or available < 400) else 0
         self.cool_samples = (self.cool_samples + 1 if busy < 55 and available >= 640
                              and capped is False else 0)
         if available < 256:
@@ -1266,7 +1277,7 @@ class CloudKeyPolicy:
                 ticks = list(map(int, f.readline().split()[1:9]))
             total, idle = sum(ticks), ticks[3]
             previous, self.last_cpu = self.last_cpu, (total, idle)
-            busy = 100
+            busy = 0
             if previous and total > previous[0]:
                 busy = 100 * (1 - (idle - previous[1]) / (total - previous[0]))
             with open('/proc/meminfo') as f:
@@ -1277,15 +1288,25 @@ class CloudKeyPolicy:
             except (OSError, ValueError):
                 capped = None
             self.observe(busy, available, capped)
+            if not previous:
+                self.cool_samples = 0
         except (OSError, ValueError, StopIteration, IndexError):
-            self.cool_samples = 0
+            self.cool_samples = self.delay = 0
             self.mode, self.limit = "balanced", 1
 
+    def defer_second(self, job):
+        now = time.monotonic()
+        if (self.delay and job.priority >= 2 and job.deadline-now > 30
+                and now-job.admitted_at < self.delay):
+            self.live_holds += 1
+            return True
+        return False
+
     def report(self):
-        return dict(mode=self.mode, backfillLimit=self.limit,
+        return dict(liveHolds=self.live_holds, holdSeconds=self.delay, mode=self.mode, backfillLimit=self.limit,
                     backfillRejected=self.refused, speechTimeouts=self.speech_timeouts)
 KS_SCRIPT
-echo "fe7267701db8010c025c171201c2919b368460dc76b3a6b432c51853f92113b5  $stage/scheduler.py" | sha256sum -c --status
+echo "f469932a5209cae7cd1dd037d8868004c67fc80d52f32fdf6129ed9a15a3a7c2  $stage/scheduler.py" | sha256sum -c --status
 cat > "$stage/plates.py" <<'KS_SCRIPT'
 """Private aggregate diagnostics and reversible CloudKey LPR options."""
 import fcntl
@@ -1374,6 +1395,12 @@ def change(mode):
     original = json.loads(BACKUP.read_bytes()) if existing else current
     require(set(original)==set(HASHES),'Invalid backup.')
     choices = variants(original)
+    if existing and current['lpr'] not in [v['lpr'] for v in choices.values()] and current['lpr']!=original['lpr']:
+        for key in choices:
+            previous=patch(original,*key,legacy=True)
+            if current['lpr']==previous['lpr']:
+                choices[key]=previous
+                break
     if mode=='off':
         require(existing,'No LPR backup found.')
         for k in HASHES:
@@ -1395,7 +1422,7 @@ def change(mode):
         require(not existing or flags==(False,False),'Restore with lpr-off before a fresh baseline.')
     else:
         raise ValueError('Unknown mode.')
-    target = choices[enhanced,au]
+    target = patch(original,enhanced,au)
     before = host.status()
     require(before['control']['connected'] and before['search']['connected'] and before['lpr']['ready'],
             'Connect AI Key, search and LPR first.')
@@ -1456,14 +1483,15 @@ if __name__=='__main__':
     except (ValueError,KeyError,OSError,RuntimeError,subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))
 KS_SCRIPT
-echo "290076090dc39af26a90fe51277de24921689e6b5d216a5cc1c6b3a39b967e99  $stage/plates.py" | sha256sum -c --status
+echo "8c2f03521e5a56b90bbc2f181533e1c1886887b15eb161684c10e79782198ebe  $stage/plates.py" | sha256sum -c --status
 cat > "$stage/plate_patch.py" <<'KS_SCRIPT'
 """Targeted edits to the pinned Keystone sources. No model weights or event data."""
 import hashlib
 
 HASHES = {
     'lpr': {'4260cdc5ef2c74ccbc17d6d015d06ef7e6c56eaa312d030d174318e424d31620'},
-    'worker': {'ab5974ac65c086c455bff722b02c2a2c76a3dfa2064fbe6136328688db5820f9',
+    'worker': {'1e03e881806d1509b5a9bef9a8f8dbcb2949d4662004bc3aa46d4c81013e4f26',
+               'ab5974ac65c086c455bff722b02c2a2c76a3dfa2064fbe6136328688db5820f9',
                'dad0dc9494b2342a5ce0ff9f2677d1d641bec0e5fd7eeb4e0eeff403a7eeac83'},
     'aiport': {'9872e67cc22ae72b8f7f00537a2148f8e49bd7a6976c9de5642f724924ce82a9',
                '524ab9d0dde6fc8950b9ac9eb492e682be46b2fc03517ab10b274a616b66220d'}
@@ -1480,11 +1508,13 @@ AU = '''    # Optional AU hints. Incomplete layouts always require supporting OC
 '''
 STAGES = ('frames candidates small aspect overlay duplicate ocrInputs invalidLength '
           'invalidText lowConfidence accepted frameErrors').split()
+BASE_STAGES = STAGES.copy()
+STAGES += ['below50','score50to55','score55to60','score60to65','score65plus']
 EVENTS = ('zoneRejected trackRejected stationarySuppressed ineligible noImages '
           'uploadAttempts uploadFailed uploadSucceeded').split()
 
 
-def patch(original, enhanced, au):
+def patch(original, enhanced, au, *, legacy=False):
     result = dict(original)
     for key, hashes in HASHES.items():
         if hashlib.sha256(original[key].encode()).hexdigest() not in hashes:
@@ -1504,7 +1534,7 @@ def patch(original, enhanced, au):
     if au:
         l('getattr(config, "plate_formats", DEFAULT_PLATE_FORMATS)','["au"]')
     l('        self.plates_detected = 0',f'''        self.ks_counts = {{k: 0 for k in {EVENTS!r}}}
-        self.ks_sources = {{s: {{k: 0 for k in {STAGES!r}}} for s in ("aiKey","aiPort")}}
+        self.ks_sources = {{s: {{k: 0 for k in {(BASE_STAGES if legacy else STAGES)!r}}} for s in ("aiKey","aiPort")}}
         self.plates_detected = 0''')
     l('            "platesDetected": self.plates_detected,',f'''            "plateDiagnostics": {{
                 "enhanced": {enhanced!r}, "australian": {au!r},
@@ -1588,9 +1618,74 @@ def patch(original, enhanced, au):
             raise
         if sending_plate:
             plate_stats["uploadSucceeded" if delivered else "uploadFailed"] += 1''')
+    if not legacy:
+        old = "            if cands[0][1] < float(self.config.min_ocr_confidence):"
+        l(old, """            score_band = float(cands[0][1])
+            counts["below50" if score_band < .50 else "score50to55" if score_band < .55
+                   else "score55to60" if score_band < .60 else "score60to65" if score_band < .65
+                   else "score65plus"] += 1
+""" + old)
     return result
 KS_SCRIPT
-echo "9a936f2d5a7c8ac9d2abeac9595223c33b02b72bd48b11b28d71ae8c20ae7a79  $stage/plate_patch.py" | sha256sum -c --status
+echo "7356e7f5a9d6551b54c1f1f3001b3aac48a9615645d089e67e0d9644589edc95  $stage/plate_patch.py" | sha256sum -c --status
+cat > "$stage/dashboard.py" <<'KS_SCRIPT'
+"""Read-only local console. Display aggregate counters without identifiers."""
+import time
+from pathlib import Path
+import adaptive as host
+
+
+def cap():
+    root=Path('/sys/devices/system/cpu/cpu0/cpufreq')
+    try:
+        limit,maximum=(int((root/k).read_text()) for k in ('scaling_max_freq','cpuinfo_max_freq'))
+        return f'{limit/1000:.0f} MHz' + (' (limited)' if limit<maximum else '')
+    except (ValueError,OSError):
+        return 'unknown'
+
+
+def show(data):
+    worker=data['worker']
+    port=data.get('aiport') or {}
+    policy=worker.get('adaptive') or {}
+    diag=(data.get('lpr') or {}).get('plateDiagnostics') or {}
+    print('KEYSTONE   '+time.strftime('%H:%M:%S'))
+    for label,k in [('AI Key','control'),('Search','search'),('AI Port','aiport')]:
+        print(f'{label:<9}', 'connected' if (data.get(k) or {}).get('connected') else 'offline or disabled')
+    print('Available memory',host.memory(),'MiB    CPU0 ceiling',cap())
+    print('Scheduler',policy.get('mode','stock'),'   Second job hold checks',policy.get('liveHolds','-'))
+    print('Queue            Waiting   Active')
+    for k in ('live','stt','retroactive'):
+        print(f"{k:<16} {worker.get(k+'Queued',0):>7} {worker.get(k+'Active',0):>8}")
+    for label,key in [('Jobs','completed'),('Failures','failed'),('STT empty','sttEmpty'),
+                      ('STT completed','sttCompleted'),('Backfill images','retroactiveImagesIndexed')]:
+        print(f'{label:<19}',worker.get(key,0))
+    print('Camera          Analysed    Dropped    Events   Status')
+    for i,c in enumerate(port.get('pairedCameras',[]),1):
+        n=c.get('framesAnalyzed',0)
+        flag='no frames' if not n else 'stalled' if c.get('analyzerStalled') else 'started'
+        print(f"{i:<12}{n:>12}{c.get('framesDropped',0):>11}{c.get('eventsEmitted',0):>10}   {flag}")
+    for source,counts in diag.get('sources',{}).items():
+        print(f"{source} OCR accepted {counts['accepted']}/{counts['ocrInputs']}   Low confidence {counts['lowConfidence']}")
+        if 'score55to60' in counts:
+            print('  Confidence   <50   50-55   55-60   60-65   >=65')
+            print(' '*12+''.join(f'{counts[key]:7}' for key in
+                   ('below50','score50to55','score55to60','score60to65','score65plus')))
+    print('AI Key upload callbacks', (data.get('lpr') or {}).get('aiKeyUploads',0))
+    print('Counts since service start. Press Ctrl+C to exit.',flush=True)
+
+
+if __name__=='__main__':
+    try:
+        while True:
+            data=host.status()
+            print('\033[2J\033[H',end='')
+            show(data)
+            time.sleep(5)
+    except KeyboardInterrupt:
+        pass
+KS_SCRIPT
+echo "8e6d3bff54942a946c37b7de8116145b4abf270816d62ee126334203661e21db  $stage/dashboard.py" | sha256sum -c --status
 }
 # The embedded scripts have already been verified and staged in $stage.
 confirm(){
@@ -1608,7 +1703,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -1623,6 +1718,7 @@ launch(){
    echo "13) Enable Whisper  14) Speech status  15) Disable Whisper"
    echo "20) Enhanced LPR    21) LPR diagnostics   22) Restore LPR"
    echo "23) Australian plate hints   24) Baseline LPR counters"
+   echo "25) Live dashboard"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
@@ -1636,6 +1732,7 @@ launch(){
   esac
  fi
  case $choice in
+  25|dashboard) python3 -B "$stage/dashboard.py";;
   20|lpr-enable)
    if confirm 'Enable CCT S V2 and counters? Downloads 5.3 MB and restarts Keystone.'; then python3 -B "$stage/plates.py" enable; fi;;
   21|lpr-status) python3 -B "$stage/plates.py" status;;

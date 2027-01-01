@@ -11,9 +11,11 @@ class CloudKeyPolicy:
         self.last_cpu = None
         self.cool_samples = 0
         self.refused = 0
+        self.live_holds = self.delay = 0
         self.speech_timeouts = 0
 
     def observe(self, busy, available, capped):
+        self.delay = 10 if available < 256 else 4 if (capped or busy >= 90 or available < 400) else 0
         self.cool_samples = (self.cool_samples + 1 if busy < 55 and available >= 640
                              and capped is False else 0)
         if available < 256:
@@ -35,7 +37,7 @@ class CloudKeyPolicy:
                 ticks = list(map(int, f.readline().split()[1:9]))
             total, idle = sum(ticks), ticks[3]
             previous, self.last_cpu = self.last_cpu, (total, idle)
-            busy = 100
+            busy = 0
             if previous and total > previous[0]:
                 busy = 100 * (1 - (idle - previous[1]) / (total - previous[0]))
             with open('/proc/meminfo') as f:
@@ -46,10 +48,20 @@ class CloudKeyPolicy:
             except (OSError, ValueError):
                 capped = None
             self.observe(busy, available, capped)
+            if not previous:
+                self.cool_samples = 0
         except (OSError, ValueError, StopIteration, IndexError):
-            self.cool_samples = 0
+            self.cool_samples = self.delay = 0
             self.mode, self.limit = "balanced", 1
 
+    def defer_second(self, job):
+        now = time.monotonic()
+        if (self.delay and job.priority >= 2 and job.deadline-now > 30
+                and now-job.admitted_at < self.delay):
+            self.live_holds += 1
+            return True
+        return False
+
     def report(self):
-        return dict(mode=self.mode, backfillLimit=self.limit,
+        return dict(liveHolds=self.live_holds, holdSeconds=self.delay, mode=self.mode, backfillLimit=self.limit,
                     backfillRejected=self.refused, speechTimeouts=self.speech_timeouts)

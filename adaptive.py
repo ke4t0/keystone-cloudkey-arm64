@@ -45,7 +45,12 @@ def patch(raw):
                 heapq.heapify(self._queue)
                 return urgent
         if not waits(self._queue[0]):''')
-    change('            # Leave excess captions queued', '''            if self.live_active >= 2:
+    change('            # Leave excess captions queued', '''            self.cloudkey.sample()
+            if self.live_active == 1 and self.cloudkey.defer_second(self._queue._queue[0]):
+                if not self._speech_timer:
+                    self._speech_timer = asyncio.get_running_loop().call_later(1, self._end_speech_wait)
+                return None
+            if self.live_active >= 2:
                 return None
             # Leave excess captions queued''')
     change('            job = self._queue.get_runnable(', '''            job = self._queue.get_runnable(
@@ -106,7 +111,10 @@ def restart():
 
 def restore():
     old = BACKUP.read_bytes()
-    require(WORKER.read_bytes() in (old,patch(old)), 'Worker changed. Refusing overwrite.')
+    current = WORKER.read_bytes()
+    require(current in (old,patch(old)) or hashlib.sha256(current).hexdigest() ==
+            'dad0dc9494b2342a5ce0ff9f2677d1d641bec0e5fd7eeb4e0eeff403a7eeac83',
+            'Worker changed. Refusing overwrite.')
     atomic(WORKER,old,0o644)
     restart()
     BACKUP.unlink()
@@ -154,7 +162,7 @@ def aggregate(s):
     policy = w.get('adaptive',{})
     cameras = s.get('aiport',{}).get('pairedCameras',[])
     result = {k:int(w[k]) for k in COUNTERS}
-    for k in ('speechTimeouts','backfillRejected'):
+    for k in ('speechTimeouts','backfillRejected','liveHolds'):
         if k in policy:
             result[k] = int(policy[k])
     lpr = s.get('lpr') or {}
@@ -166,7 +174,8 @@ def aggregate(s):
         from plate_patch import EVENTS, STAGES
         for source in ('aiKey','aiPort'):
             for key in STAGES:
-                result['lpr.'+source+'.'+key] = int(diag['sources'][source][key])
+                if key in diag['sources'][source]:
+                    result['lpr.'+source+'.'+key] = int(diag['sources'][source][key])
         for key in EVENTS:
             result['lpr.events.'+key] = int(diag['events'][key])
     mode = policy.get('mode')

@@ -130,7 +130,7 @@ The experimental scheduler is opt-in. Enabling or restoring it restarts Keystone
 
 - Up to two foreground jobs can run, with one speech job at a time. Speech can overlap captions after a shorter hold and gains priority over ordinary captions after 20 seconds. Interactive requests retain priority.
 - New historical batches wait for foreground work to clear. Sustained live traffic can delay them indefinitely. Protect must send the jobs. This option cannot trigger a backfill.
-- The scheduler normally admits one historical batch. Three consecutive samples below 55% non-idle with at least 640 MiB available and no detected CPU frequency cap allow two. High load, a cap or less than 400 MiB available slows admission. Below 256 MiB new historical work pauses. Status shows the most recent backfill decision. CPU limits and thermal protections stay unchanged.
+- The scheduler normally admits one historical batch. Three consecutive samples below 55% non-idle with at least 640 MiB available and no detected CPU frequency cap allow two. High load, a cap or less than 400 MiB available slows admission. Below 256 MiB new historical work pauses. Status shows the last scheduling sample. CPU limits and thermal protections stay unchanged.
 
 ## Plate recognition
 
@@ -157,3 +157,13 @@ Options 20 and 23 each include counters and preserve the other option. Changes r
 - AI Port records standalone `zoneRejected` and vehicle `trackRejected` separately. AI Key counts `stationarySuppressed` plates and events excluded from delivery (`ineligible`, `noImages`). Upload attempts, successes and failures count callbacks containing LPR data. A successful callback does not confirm the displayed text. A cancelled callback can leave an unmatched attempt.
 
 The launcher backs up verified original modules to a private file under /data/keystone-arm64. It checks connections, OCR readiness and previously active cameras, allowing up to three minutes. Failed activation attempts to restore the previous state. If interrupted, use 22 to recover. Unexpected source edits block restoration. Check 21 again after reconnection. Keep backups and raw logs private.
+
+## Live performance checks
+
+Run `bash run.sh dashboard` (option 25) in an interactive SSH session on either unit. This is a read-only terminal display with no new server or network listener. Run it in two sessions to compare devices. The CPU0 ceiling reflects the configured maximum, which can change under thermal load. Check whether camera counts advance. A camera with no frames may be disconnected.
+
+Wait for any benchmark to finish before restarting Keystone. For an existing enhanced Australian installation, running `bash run.sh lpr-au` with the new launcher refreshes the counters while preserving enhanced OCR. The new score bands cover valid OCR candidates before confidence filtering. Each range includes its lower boundary and excludes its upper boundary. Empty OCR results are counted separately. Verify reads against footage before changing thresholds.
+
+Adaptive scheduling remains opt-in. When a foreground job is active, a second ordinary job may wait until it is four seconds old under a CPU frequency cap, at least 90% non-idle time or less than 400 MiB available. Below 256 MiB the age threshold is ten seconds. Interactive requests, reverification and jobs within 30 seconds of their deadline bypass this additional hold. Existing speech priority rules still apply. The liveHolds counter counts deferred dispatch checks, including repeated checks for the same job. Thermal limits and CPU governors remain unchanged.
+
+To test the scheduler on a unit with LPR options installed, record your options and restore LPR with 22. If an older scheduler is installed, restore it with 18. Enable 16, then reapply your LPR options in their original order. Each change restarts Keystone. To undo this test restore LPR first, then disable the scheduler and reapply your original LPR options. Compare similar camera workloads and check queue growth and timeouts. Hardware gains have not been established.

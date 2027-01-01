@@ -85,6 +85,12 @@ def change(mode):
     original = json.loads(BACKUP.read_bytes()) if existing else current
     require(set(original)==set(HASHES),'Invalid backup.')
     choices = variants(original)
+    if existing and current['lpr'] not in [v['lpr'] for v in choices.values()] and current['lpr']!=original['lpr']:
+        for key in choices:
+            previous=patch(original,*key,legacy=True)
+            if current['lpr']==previous['lpr']:
+                choices[key]=previous
+                break
     if mode=='off':
         require(existing,'No LPR backup found.')
         for k in HASHES:
@@ -106,7 +112,7 @@ def change(mode):
         require(not existing or flags==(False,False),'Restore with lpr-off before a fresh baseline.')
     else:
         raise ValueError('Unknown mode.')
-    target = choices[enhanced,au]
+    target = patch(original,enhanced,au)
     before = host.status()
     require(before['control']['connected'] and before['search']['connected'] and before['lpr']['ready'],
             'Connect AI Key, search and LPR first.')

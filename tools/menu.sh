@@ -14,7 +14,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -29,6 +29,7 @@ launch(){
    echo "13) Enable Whisper  14) Speech status  15) Disable Whisper"
    echo "20) Enhanced LPR    21) LPR diagnostics   22) Restore LPR"
    echo "23) Australian plate hints   24) Baseline LPR counters"
+   echo "25) Live dashboard"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
@@ -42,6 +43,7 @@ launch(){
   esac
  fi
  case $choice in
+  25|dashboard) python3 -B "$stage/dashboard.py";;
   20|lpr-enable)
    if confirm 'Enable CCT S V2 and counters? Downloads 5.3 MB and restarts Keystone.'; then python3 -B "$stage/plates.py" enable; fi;;
   21|lpr-status) python3 -B "$stage/plates.py" status;;
