@@ -2,6 +2,25 @@
 
 [Quick start](README.md) · [Benchmarks](benchmarks.md)
 
+## Launcher menu
+
+Run the launcher again whenever you want to change a setting. Enabling or restoring an add-on restarts Keystone, briefly interrupts streams and resets counters.
+
+| Feature | Menu options | What to check |
+| --- | --- | --- |
+| AI Key | **1** Status · **2** Start · **3** Enable boot | Check adoption and search in Protect. |
+| Installation | **7** Check · **8** Install | Available on a new unit. Choose a separate, unused address. |
+| AI Port | **4** Status · **5** Enable · **6** Disable · **9** Diagnose | Adopt the second device in Protect. Use H.264 for live view and recording. |
+| Low-power AI Port | **10** Enable Nano · **11** Status · **12** Restore Tiny | Configure an H.264 ONVIF substream. Check that analysed frames increase. |
+| English transcription | **13** Enable · **14** Status · **15** Disable | Whisper processes up to 30 seconds per request locally. Check microphone permissions first. |
+| Adaptive scheduling | **16** Enable · **17** Status · **18** Disable | Prioritises live work. Protect must supply historical jobs. |
+| Benchmark | **19** Sample for five minutes | Keep the session open. Compare similar workloads. |
+| Plate recognition | **20** Enhanced OCR · **21** Diagnostics · **22** Restore | Start with **24** for baseline counters. Compare results before and after **20**. |
+| Australian plates | **23** Enable format hints | Optional. Keeps custom plates eligible. [LPR guide](#plate-recognition) |
+| Live dashboard | **25** Read-only status | Shows memory, CPU frequency ceiling, queues, camera counters and LPR results every five seconds. Exit with Ctrl+C. |
+| Vision | **26** Status · **27** Compare | Synthetic FP32 and INT8 test only. Live search keeps FP32. |
+| [Memory mode](#memory-mode) | **28** Enable · **29** Restore | Unloads idle search text and reduces batch sizes. Both actions restart Keystone. |
+
 ## Manual installation via SCP
 
 Copy the three scripts from this repository to the CloudKey. Replace the example address with the management IP.
@@ -92,24 +111,6 @@ curl -fsSL https://raw.githubusercontent.com/ke4t0/keystone-cloudkey-arm64/main/
 - Run the same command with `stt-status` after a new speech event. Check `ready=True`, an increasing `segments` count, and the actual words in Protect. An empty result can still increment `completed`. Counters reset on restart. An English sample was transcribed under ARM64 emulation. Protect requests have also produced speech segments on a CloudKey. Verify accuracy on your own recordings.
 - Use `stt-off` before changing AI Port or low-power mode. This restarts Keystone and leaves verified model files on disk for reuse. Rollback refuses to overwrite unrelated configuration edits. The pre-change file is stored at `/data/keystone-arm64/stt-before.yaml` while enabled.
 
-## Development and attribution
-
-After editing a script or tools/menu.sh, regenerate run.sh with `python3 tools/build-launcher.py`. Run `bash tests/check.sh` from a Linux checkout with Bash, Python 3 and standard Linux utilities. These offline tests check shell syntax, subnet validation, and AI Port configuration changes. They do not install anything.
-
-- [Keystone](https://github.com/seeARMS/keystone) by Colin Armstrong provides the AI Key, AI Port and ARM64 image.
-- [sdona49’s CloudKey port](https://github.com/sdona49/keystone-cloudkey/tree/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd) provides the lightweight MobileCLIP2 application code. The installer lists source hashes and the ARM64 manifest digest.
-- Keystone credits [Olli0103’s unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai) for portions of the control, adoption, TLS, worker and AI Port code. See [Keystone’s original NOTICE](https://github.com/sdona49/keystone-cloudkey/blob/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd/NOTICE) for the full acknowledgements.
-
-| Function | Model and distribution credits |
-| --- | --- |
-| Visual search | [Apple MobileCLIP2](https://github.com/apple/ml-mobileclip) and [felixhrdyn’s ONNX export](https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx) |
-| Face detection and matching | [InsightFace](https://github.com/deepinsight/insightface) |
-| Plate detection and reading | [faisalthaheem’s Open LPR models](https://huggingface.co/faisalthaheem/open-lpr-models) and [ankandrew’s fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) |
-| AI Port object detection | [Megvii YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) Tiny and Nano |
-| Transcription | [OpenAI Whisper](https://github.com/openai/whisper) and [ONNX Community’s Tiny export](https://huggingface.co/onnx-community/whisper-tiny) |
-
-Third-party components retain their respective licences. This project is independent of Ubiquiti. No public distribution licence has been selected for these packaging scripts.
-
 ## Measuring performance and scheduling
 
 Run these commands from a downloaded copy of run.sh on an existing installation. The benchmark alone makes no configuration changes.
@@ -189,3 +190,30 @@ Use `bash run.sh memory-off` to restore the saved embedder. Both switches restar
 Run `bash run.sh vision-test` while idle. It checks the installed FP32 model and downloads the [publisher's INT8 file](https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx) into memory, verifying both SHA-256 digests. Each probe runs separately in a new network namespace with four CPU threads. It uses synthetic inputs only, one warm-up and eight timed calls. At least 320 MiB available memory is required before each run. The probe temporarily adds CPU and memory load. It never selects INT8 for live search or writes to the index.
 
 Lower median milliseconds means faster inference. Cosine similarities near one indicate similar vector directions for the four inputs. Near-zero values in development testing raised compatibility concerns. These checks cannot establish real-world retrieval accuracy.
+
+## Development and attribution
+
+The root shell scripts support manual installation. Python helpers live in [src/](src/), and [tools/menu.sh](tools/menu.sh) defines the menu. Edit those sources and regenerate the self-contained launcher. The build embeds the helpers so the CloudKey only needs `run.sh`.
+
+Run these offline checks from the repository root on Linux with Bash, Python 3 and standard Linux utilities.
+
+```bash
+python3 tools/build-launcher.py
+bash tests/check.sh
+```
+
+Commit the generated launcher with its source changes. Tests cover launcher integrity, addresses, add-on configuration and rollback. They do not install Keystone or test camera hardware.
+
+- [Keystone](https://github.com/seeARMS/keystone) by Colin Armstrong provides the AI Key, AI Port and ARM64 image.
+- [sdona49’s CloudKey port](https://github.com/sdona49/keystone-cloudkey/tree/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd) provides the lightweight MobileCLIP2 application code. The installer lists source hashes and the ARM64 manifest digest.
+- Keystone credits [Olli0103’s unifi-protect-local-ai](https://github.com/Olli0103/unifi-protect-local-ai) for portions of the control, adoption, TLS, worker and AI Port code. See [Keystone’s original NOTICE](https://github.com/sdona49/keystone-cloudkey/blob/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd/NOTICE) for the full acknowledgements.
+
+| Function | Model and distribution credits |
+| --- | --- |
+| Visual search | [Apple MobileCLIP2](https://github.com/apple/ml-mobileclip) and [felixhrdyn’s ONNX export](https://huggingface.co/felixhrdyn/mobileclip2-s0-onnx) |
+| Face detection and matching | [InsightFace](https://github.com/deepinsight/insightface) |
+| Plate detection and reading | [faisalthaheem’s Open LPR models](https://huggingface.co/faisalthaheem/open-lpr-models) and [ankandrew’s fast-plate-ocr](https://github.com/ankandrew/fast-plate-ocr) |
+| AI Port object detection | [Megvii YOLOX](https://github.com/Megvii-BaseDetection/YOLOX) Tiny and Nano |
+| Transcription | [OpenAI Whisper](https://github.com/openai/whisper) and [ONNX Community’s Tiny export](https://huggingface.co/onnx-community/whisper-tiny) |
+
+Third-party components retain their respective licences. This project is independent of Ubiquiti. No public distribution licence has been selected for these packaging scripts.

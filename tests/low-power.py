@@ -1,6 +1,6 @@
 from pathlib import Path
 import runpy
-m=runpy.run_path('low-power.py')
+m=runpy.run_path('src/low-power.py')
 conf=Path('keystone-aiport.sh').read_text().split('block="""')[1].split('"""')[0]
 cfg='device: {}\n'+conf+'vision: {}\n'
 assert m['configure'](cfg)==cfg.replace('yolox_tiny','yolox_nano')

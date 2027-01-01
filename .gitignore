@@ -13,3 +13,29 @@ dl/
 data/
 address
 config.yaml
+
+# Local environments and editor files
+.venv/
+*.py[cod]
+.pytest_cache/
+.DS_Store
+.vscode/
+.idea/
+
+# Local diagnostics, snapshots and recovery files
+/private/
+/scratch/
+*.jsonl
+/*24h*.json
+/before.json
+/after.json
+/*-before*.py
+/*-before*.yaml
+/*-original.json
+/address.*
+*.sql
+*.dump
+*.tar*
+*.p12
+*.sqlite*
+*.bin

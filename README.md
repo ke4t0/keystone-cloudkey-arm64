@@ -19,30 +19,18 @@ SSH into the CloudKey as root. Review [run.sh](run.sh) first. This command runs 
 curl -fsSL https://raw.githubusercontent.com/ke4t0/keystone-cloudkey-arm64/main/run.sh | bash
 ```
 
-**Already installed?** Use the same command and select **1** for status or **2** to start. No reinstall is needed.
+**Already installed?** Skip installation and use the [launcher menu](GUIDE.md#launcher-menu).
 
 1. On a new unit, choose **7** to check requirements. Run the launcher again and choose **8** to install.
 2. Enter the unused AI Key IP with its prefix (for example, `192.168.1.50/24`), the gateway and the Protect console IP. Keep the CloudKey's management IP separate.
 3. Type `ACCEPT` if you agree to the terms. Choose whether to start automatically after reboot.
 4. Adopt the AI Key in Protect, assign one camera and trigger a new event. Try a Find Anything search. The first search may start a background index build.
 
-## Launcher menu
+## Using an installed CloudKey
 
-Run the launcher again whenever you want to change a setting. Enabling or restoring an add-on restarts Keystone, briefly interrupts streams and resets counters.
+Choose **25** for a live dashboard or **19** for a five-minute benchmark. Use **1** to check status and **2** to start a stopped installation. Changing add-ons can interrupt streams and reset counters.
 
-| Feature | Menu options | What to check |
-| --- | --- | --- |
-| AI Key | **1** Status · **2** Start · **3** Enable boot | Check adoption and search in Protect. |
-| AI Port | **4** Status · **5** Enable · **6** Disable · **9** Diagnose | Adopt the second device in Protect. Use H.264 for live view and recording. |
-| Low-power AI Port | **10** Enable Nano · **11** Status · **12** Restore Tiny | Configure an H.264 ONVIF substream. Check that analysed frames increase. |
-| English transcription | **13** Enable · **14** Status · **15** Disable | Whisper processes up to 30 seconds per request locally. Check microphone permissions first. |
-| Adaptive scheduling | **16** Enable · **17** Status · **18** Disable | Prioritises live work. Protect must supply historical jobs. |
-| Benchmark | **19** Sample for five minutes | Keep the session open. Compare similar workloads. |
-| Plate recognition | **20** Enhanced OCR · **21** Diagnostics · **22** Restore | Start with **24** for baseline counters. Compare results before and after **20**. |
-| Australian plates | **23** Enable format hints | Optional. Keeps custom plates eligible. [LPR guide](GUIDE.md#plate-recognition) |
-| Live dashboard | **25** Read-only status | Shows memory, CPU frequency ceiling, queues, camera counters and LPR results every five seconds. Exit with Ctrl+C. |
-| Vision | **26** Status · **27** Compare | Synthetic FP32 and INT8 test only. Live search keeps FP32. |
-| [Memory mode](GUIDE.md#memory-mode) | **28** Enable · **29** Restore | Unloads idle search text and reduces batch sizes. Both actions restart Keystone. |
+[Full launcher menu](GUIDE.md#launcher-menu) · [AI Port](GUIDE.md#optional-ai-port-x) · [Transcription](GUIDE.md#local-english-transcription-experimental) · [Plate recognition](GUIDE.md#plate-recognition) · [Memory mode](GUIDE.md#memory-mode)
 
 **Test status.** Live indexing, Find Anything, AI Port detections and speech segments have been observed on hardware. The add-ons are experimental. Scheduling gains, continuous recording, face matching, ReID and plate recognition accuracy still need validation.
 

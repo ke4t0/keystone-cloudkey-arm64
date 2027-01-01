@@ -4,7 +4,7 @@ from pathlib import Path
 import sys
 import tempfile
 from unittest.mock import patch
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0,str(Path(__file__).resolve().parents[1] / 'src'))
 import transcription as stt
 
 old = Path(sys.argv[1]).read_bytes()
