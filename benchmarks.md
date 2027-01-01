@@ -4,7 +4,68 @@
 
 These measurements come from live camera workloads on CloudKey Gen2 Plus hardware with eight ARM64 CPU cores and 2.9 GiB of usable RAM per unit. Keystone ran locally on CPU, with Protect on a separate console. Each section describes a separate sample. Workload and camera activity varied between runs.
 
-## Two CloudKeys under mixed load
+## Endurance test • approximately 27 hours
+
+**The two units completed 7,730 of 7,841 finished jobs (98.6%).** Both ran YOLOX Nano, local Whisper Tiny INT8 and historical indexing. Neither service reported an automatic restart. Three of the six paired camera analysers still showed zero frames and a stalled status at capture.
+
+Service age comes from the systemd activation time and the host clock at collection. Each unit contributed one cumulative snapshot, taken roughly 90 seconds apart. The combined average was approximately **287 completed jobs per hour** over the observed service lifetimes. This includes multiple kinds of work on the same events.
+
+### Reliability and indexing
+
+| Metric | CloudKey 1 | CloudKey 2 | Combined |
+| --- | ---: | ---: | ---: |
+| Service age, rounded | 26 h 58 min | 26 h 59 min | — |
+| Automatic restarts | 0 | 0 | 0 |
+| All jobs completed / failed | 3,606 / 63 | 4,124 / 48 | 7,730 / 111 |
+| Historical jobs completed / failed | 1,293 / 0 | 1,427 / 0 | 2,720 / 0 |
+| Historical images indexed / skipped | 1,916 / 154 | 2,065 / 198 | 3,981 / 352 |
+| Caption samples | 1,838 | 2,131 | 3,969 |
+| Mean caption processing time | 13.23 s | 6.98 s | 9.87 s |
+| Speech jobs completed / failed | 475 / 61 | 566 / 48 | 1,041 / 109 |
+| Speech failure rate | 11.4% | 7.8% | 9.5% |
+| Empty transcripts / segments | 167 / 1,058 | 175 / 1,307 | 342 / 2,365 |
+| Mean transcriber time | 27.50 s | 27.33 s | — |
+
+Speech accounted for 109 of 111 failures. The speech failure rate fell from 25.9% in the earlier mixed-load sample to 9.5%. Different workloads and sample lengths prevent attributing the change to Nano. A completed request can return an empty transcript.
+
+All three queues were empty at capture on each unit, with one live job active per unit. Both search databases were healthy and both semantic indexes ready. The historical counters average about 148 indexed images per hour combined across the full run, including idle periods. The snapshots cannot establish when the backlog drained or whether Protect has more eligible events.
+
+### Camera and host health
+
+| Metric | CloudKey 1 | CloudKey 2 |
+| --- | ---: | ---: |
+| AI Port mode | Standard stream selection, Nano override | Nano low power |
+| Analysers stalled / paired | 2 / 4 | 1 / 2 |
+| Frames analysed / dropped | 136,875 / 8,960 | 96,785 / 351 |
+| Detector frames / emitted events | 3,740 / 321 | 1,959 / 184 |
+| Face events scanned / matches | 742 / 0 | 836 / 0 |
+| Plate events / plates / uploads | 1,168 / 0 / 0 | 1,376 / 1 / 1 |
+| Host non-idle CPU, mean / peak over five minutes | 20.1% / 63% | 17.3% / 86% |
+| Service memory at capture | 1,374 MiB | 874 MiB |
+| Host available memory | 379 MiB | 703 MiB |
+| Disk swap used | 98.4 MiB | 0 |
+
+Each CPU sample uses 60 five-second intervals, excluding the boot average. Both thermal logs showed the CPU frequency ceiling moving between 1.805 and 2.016 GHz. The last 30 entries per host cannot establish time spent throttled over the full run. A single memory snapshot cannot establish a leak.
+
+CloudKey 2's stalled camera was waiting for a substream. Its active analyser used an 848 × 480 substream. CloudKey 1's configuration label still read standard, but its inference counters confirmed Nano. Both face galleries were empty. Plate accuracy was unverified.
+
+### CPU inference runs
+
+| Model or stage | CloudKey 1 | CloudKey 2 |
+| --- | ---: | ---: |
+| AI Port YOLOX Nano | 5,357 | 1,959 |
+| CLIP vision | 4,545 | 5,267 |
+| CLIP text | 33 | 33 |
+| Face detection | 1,924 | 1,440 |
+| Face embedding | 43 | 21 |
+| Plate detection | 8,710 | 3,009 |
+| Plate OCR | 286 | 55 |
+| Whisper encoder | 1,558 | 1,841 |
+| Whisper decoder | 48,982 | 58,825 |
+
+All nine model failure counters on each unit were zero. Jobs can still fail elsewhere in the pipeline. A speech job may invoke the decoder many times.
+
+## Earlier mixed-load test with two CloudKeys
 
 **Both units processed historical events while also handling live work and speech requests.** Across the 434 seconds common to both log excerpts, the units logged 41 historical event completions and 66 indexed thumbnails. That works out to **5.67 events/min and 9.12 images/min combined**.
 
