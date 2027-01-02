@@ -3,7 +3,9 @@ import json
 import statistics
 import sys
 import time
+print('[probe] NumPy', file=sys.stderr, flush=True)
 import numpy as np
+print('[probe] ONNX Runtime', file=sys.stderr, flush=True)
 import onnxruntime as ort
 
 ort.disable_telemetry_events()
@@ -11,6 +13,7 @@ options=ort.SessionOptions()
 options.intra_op_num_threads=int(sys.argv[2])
 options.inter_op_num_threads=1
 options.add_session_config_entry('session.intra_op.allow_spinning','0')
+print('[probe] loading model', file=sys.stderr, flush=True)
 sess=ort.InferenceSession(sys.stdin.buffer.read() if sys.argv[1]=='-' else sys.argv[1],options,providers=['CPUExecutionProvider'])
 inp=sess.get_inputs()[0]
 assert inp.shape[1:]==[3,256,256]
@@ -24,6 +27,7 @@ def run(frame):
     norm=float(np.linalg.norm(result))
     assert norm>0
     return (result[0]/norm).tolist()
+print('[probe] inference', file=sys.stderr, flush=True)
 run(samples[0])
 times=[]
 rows=[]

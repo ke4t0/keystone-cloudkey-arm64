@@ -1794,11 +1794,8 @@ def probe(data,digest):
     require(hashlib.sha256(data).hexdigest() == digest, 'Unexpected model checksum.')
     require(host.memory() >= 320, 'Less than 320 MiB available. Retry when idle.')
     code = Path(__file__).with_name('vision_probe.py').read_text()
-    result = subprocess.run(['unshare','--net','chroot','--userspec=10001:10001',str(ROOT),
-        '/usr/bin/env','-i','OPENBLAS_NUM_THREADS=1','OMP_NUM_THREADS=2','MALLOC_ARENA_MAX=2',
-        '/usr/local/bin/python3','-I','-B','-c',code,'-','4'],
-        input=data,stdout=subprocess.PIPE,timeout=180,check=True)
-    return json.loads(result.stdout)
+    import probe_host
+    return json.loads(probe_host.run(ROOT, code, ['-', '4'], data, 180, capture=True))
 
 
 def compare(a,b):
@@ -1845,14 +1842,16 @@ if __name__=='__main__':
     except (OSError, KeyError, ValueError, RuntimeError) as exc:
         sys.exit(str(exc))
 KS_SCRIPT
-echo "9764aa0a6df1583fb0ef83da8962f8859dfd03a307926e008bf5ac709840129e  $stage/vision.py" | sha256sum -c --status
+echo "df30b55fba9ddb2fb2a5744f5e33ba5d6ceb1b14f8be6c6841da335b61337583  $stage/vision.py" | sha256sum -c --status
 cat > "$stage/vision_probe.py" <<'KS_SCRIPT'
 """Standalone synthetic CPU probe. Runs inside the installed ARM64 filesystem."""
 import json
 import statistics
 import sys
 import time
+print('[probe] NumPy', file=sys.stderr, flush=True)
 import numpy as np
+print('[probe] ONNX Runtime', file=sys.stderr, flush=True)
 import onnxruntime as ort
 
 ort.disable_telemetry_events()
@@ -1860,6 +1859,7 @@ options=ort.SessionOptions()
 options.intra_op_num_threads=int(sys.argv[2])
 options.inter_op_num_threads=1
 options.add_session_config_entry('session.intra_op.allow_spinning','0')
+print('[probe] loading model', file=sys.stderr, flush=True)
 sess=ort.InferenceSession(sys.stdin.buffer.read() if sys.argv[1]=='-' else sys.argv[1],options,providers=['CPUExecutionProvider'])
 inp=sess.get_inputs()[0]
 assert inp.shape[1:]==[3,256,256]
@@ -1873,6 +1873,7 @@ def run(frame):
     norm=float(np.linalg.norm(result))
     assert norm>0
     return (result[0]/norm).tolist()
+print('[probe] inference', file=sys.stderr, flush=True)
 run(samples[0])
 times=[]
 rows=[]
@@ -1882,7 +1883,7 @@ for image in samples*2:
     times.append((time.monotonic()-start)*1000)
 print(json.dumps(dict(medianMs=round(statistics.median(times),2),vectors=rows[:4])))
 KS_SCRIPT
-echo "d84b8a41fe8e9698f97f5a041a080491659089d5edb9e598a45ab7013bb9fc8a  $stage/vision_probe.py" | sha256sum -c --status
+echo "e4420b6072c7cb69109101a9af4900351cde7e049015144be41ec6b76130171f  $stage/vision_probe.py" | sha256sum -c --status
 cat > "$stage/backport.py" <<'KS_SCRIPT'
 """Optional, hash-locked CloudKey backport of selected seeARMS/Keystone changes.
 See upstream/NOTICE, upstream/LICENSE and GUIDE.md. No model or database edits.
@@ -3617,10 +3618,9 @@ def reid(paths):
         payload.extend(data)
     install('osnet')
     code = Path(__file__).with_name('reid_probe.py').read_text()
-    subprocess.run(['unshare','--net','chroot','--userspec=10001:10001',str(ROOT),'/usr/bin/env',
-        '-i','OPENBLAS_NUM_THREADS=1','OMP_NUM_THREADS=2','MALLOC_ARENA_MAX=2',
-        '/usr/local/bin/python3','-I','-B','-c',code,'/opt/ks64-quality/osnet.onnx']+
-        (['crops'] if paths else []),input=bytes(payload),timeout=120,check=True)
+    import probe_host
+    args = ['/opt/ks64-quality/osnet.onnx'] + (['crops'] if paths else [])
+    probe_host.run(ROOT, code, args, bytes(payload), 120)
 
 
 if __name__=='__main__':
@@ -3642,7 +3642,7 @@ if __name__=='__main__':
     except (OSError,ValueError,KeyError,RuntimeError) as exc:
         sys.exit(str(exc))
 KS_SCRIPT
-echo "4d6a2268533bac199994e600e72b08d26282b95a02140b566061de70489a3d9f  $stage/quality.py" | sha256sum -c --status
+echo "af4abe5414ce0a545c42450dcb4b7a2992c5d3c80d168b7fab52afaf0fcd6815  $stage/quality.py" | sha256sum -c --status
 cat > "$stage/quality_runtime.py" <<'KS_SCRIPT'
 # CloudKey CPU-only extensions. Embedded into the pinned runtime by quality.py.
 import threading as _ks_threading
@@ -3834,21 +3834,26 @@ from io import BytesIO
 import json
 import sys
 import time
+print('[probe] NumPy', file=sys.stderr, flush=True)
 import numpy as np
+print('[probe] ONNX Runtime', file=sys.stderr, flush=True)
 import onnxruntime as ort
-from PIL import Image, ImageOps
 
 ort.disable_telemetry_events()
 opts = ort.SessionOptions()
 opts.intra_op_num_threads = 2
 opts.inter_op_num_threads = 1
+opts.enable_cpu_mem_arena = False
+opts.enable_mem_pattern = False
 opts.add_session_config_entry('session.intra_op.allow_spinning','0')
+print('[probe] loading model', file=sys.stderr, flush=True)
 session = ort.InferenceSession(sys.argv[1],opts,providers=['CPUExecutionProvider'])
 if session.get_inputs()[0].shape != [16,3,256,128]:
     raise ValueError('Unexpected OSNet shape')
 batch = np.zeros((16,3,256,128),dtype=np.float32)
 real = len(sys.argv)>2
 if real:
+    from PIL import Image, ImageOps
     for i in range(3):
         size = int.from_bytes(sys.stdin.buffer.read(4),'big')
         if not 0<size<=4194304:
@@ -3862,6 +3867,7 @@ if real:
 else:
     batch[:3] = np.random.default_rng(42).standard_normal((3,3,256,128))
 batch[3] = batch[0]
+print('[probe] inference', file=sys.stderr, flush=True)
 start = time.monotonic()
 out = session.run(None,{'input':batch})[0]
 elapsed = int((time.monotonic()-start)*1000)
@@ -3877,7 +3883,63 @@ if real:
     report.update(samePairCosine=round(float(a@b),4),differentPairCosine=round(float(a@c),4))
 print(json.dumps(report,indent=2))
 KS_SCRIPT
-echo "634ab0a5ad9109d7e614951e47f8a4fb8d49013c34d25ed9e9bb6308dcdf50b8  $stage/reid_probe.py" | sha256sum -c --status
+echo "81fec70f2f7f1fbe493091f50d3e397b98be3152a24ce5406efd56a38ddd3a07  $stage/reid_probe.py" | sha256sum -c --status
+cat > "$stage/probe_host.py" <<'KS_SCRIPT'
+"""Run a CPU probe with private mounts independent of the service."""
+import signal
+import subprocess
+import sys
+
+SETUP = r'''
+set -eu
+ulimit -c 0
+cd "$1"
+shift
+echo '[probe] private mounts' >&2
+mount -t proc -o ro,nodev,nosuid,noexec proc proc
+mount -t tmpfs -o nosuid,noexec,mode=755,size=2m tmpfs dev
+mkdir dev/shm
+mount -t tmpfs -o nodev,nosuid,noexec,size=32m,mode=1777 tmpfs dev/shm
+for n in null zero full random urandom; do
+    touch "dev/$n"
+    mount --bind "/dev/$n" "dev/$n"
+done
+ln -s /proc/self/fd dev/fd
+streams=(stdin stdout stderr)
+for n in 0 1 2; do ln -s "/proc/self/fd/$n" "dev/${streams[$n]}"; done
+mount --bind /sys/devices/system/cpu sys/devices/system/cpu
+mount -o remount,bind,ro sys/devices/system/cpu
+mount -t tmpfs -o nosuid,nodev,noexec,mode=1777,size=64m tmpfs tmp
+echo '[probe] starting embedded Python' >&2
+exec chroot --userspec=10001:10001 --groups=10001 . /usr/bin/env -i \
+    PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME=/tmp TMPDIR=/tmp \
+    OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=2 MALLOC_ARENA_MAX=2 \
+    /usr/local/bin/python3 -I -B -u -X faulthandler -c "$@"
+'''
+
+
+def run(root, code, args, payload, timeout, capture=False):
+    for name in ('proc', 'dev', 'sys/devices/system/cpu', 'tmp'):
+        path = root / name
+        if path.resolve() != path or not path.is_dir():
+            raise RuntimeError('Missing or unsafe probe mount point: ' + name)
+    print('[probe] creating private mount and network namespaces', file=sys.stderr, flush=True)
+    command = ['unshare', '--mount', '--net', '--propagation', 'private', '--',
+               '/bin/bash', '-c', SETUP, 'probe', str(root), code, *args]
+    try:
+        result = subprocess.run(command, input=payload, timeout=timeout,
+                                stdout=subprocess.PIPE if capture else None)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f'Probe timed out after {timeout}s. Check last stage above.') from None
+    rc = result.returncode
+    if rc < 0:
+        hint = {-9: ' Check memory and kernel OOM logs.', -4: ' Check CPU instruction support.'}
+        raise RuntimeError('Probe stopped by ' + signal.Signals(-rc).name + hint.get(rc, ''))
+    if rc:
+        raise RuntimeError(f'Probe exited with status {rc}. Check last stage above.')
+    return result.stdout
+KS_SCRIPT
+echo "6293bcb25621180ab1142e45201217164f5821a930ad9861a4ca0b4085721179  $stage/probe_host.py" | sha256sum -c --status
 cat > "$stage/upstream/LICENSE" <<'KS_SCRIPT'
 
                                  Apache License

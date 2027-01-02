@@ -55,6 +55,8 @@ bash run.sh reid-test
 bash run.sh reid-test reference.jpg same-person.jpg different-person.jpg
 ```
 
+The probe uses temporary private mounts and reports each stage on stderr. If it stops, keep the last stage and any error or signal. A SIGKILL can indicate memory pressure. Check kernel logs before retrying. Leave the service running.
+
 The default test checks shape, latency and repeatability with synthetic inputs. The optional test uses RGB, 128 × 256 pixels and ImageNet normalisation. Use JPEG or PNG images under 4 MiB and 4 megapixels each. Compare scores across several scenes. A higher score indicates closer embeddings. No identity threshold is calibrated. The probe emits aggregate numbers and writes no images or embeddings. It does not enable live ReID or modify the search index.
 
 ## Camera and plate backport

@@ -104,11 +104,8 @@ def probe(data,digest):
     require(hashlib.sha256(data).hexdigest() == digest, 'Unexpected model checksum.')
     require(host.memory() >= 320, 'Less than 320 MiB available. Retry when idle.')
     code = Path(__file__).with_name('vision_probe.py').read_text()
-    result = subprocess.run(['unshare','--net','chroot','--userspec=10001:10001',str(ROOT),
-        '/usr/bin/env','-i','OPENBLAS_NUM_THREADS=1','OMP_NUM_THREADS=2','MALLOC_ARENA_MAX=2',
-        '/usr/local/bin/python3','-I','-B','-c',code,'-','4'],
-        input=data,stdout=subprocess.PIPE,timeout=180,check=True)
-    return json.loads(result.stdout)
+    import probe_host
+    return json.loads(probe_host.run(ROOT, code, ['-', '4'], data, 180, capture=True))
 
 
 def compare(a,b):

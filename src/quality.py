@@ -159,10 +159,9 @@ def reid(paths):
         payload.extend(data)
     install('osnet')
     code = Path(__file__).with_name('reid_probe.py').read_text()
-    subprocess.run(['unshare','--net','chroot','--userspec=10001:10001',str(ROOT),'/usr/bin/env',
-        '-i','OPENBLAS_NUM_THREADS=1','OMP_NUM_THREADS=2','MALLOC_ARENA_MAX=2',
-        '/usr/local/bin/python3','-I','-B','-c',code,'/opt/ks64-quality/osnet.onnx']+
-        (['crops'] if paths else []),input=bytes(payload),timeout=120,check=True)
+    import probe_host
+    args = ['/opt/ks64-quality/osnet.onnx'] + (['crops'] if paths else [])
+    probe_host.run(ROOT, code, args, bytes(payload), 120)
 
 
 if __name__=='__main__':
