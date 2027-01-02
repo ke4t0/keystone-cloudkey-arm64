@@ -32,6 +32,8 @@ Choose **25** for a live dashboard or **19** for a five-minute benchmark. Use **
 
 [Full launcher menu](GUIDE.md#launcher-menu) · [AI Port](GUIDE.md#optional-ai-port-x) · [Transcription](GUIDE.md#local-english-transcription-experimental) · [Plate recognition](GUIDE.md#plate-recognition) · [Memory mode](GUIDE.md#memory-mode)
 
+**Optional camera update.** Check compatibility with **30**, apply with **31** and restore with **32**. See the [camera and plate backport guide](GUIDE.md#camera-and-plate-backport) before restarting.
+
 **Test status.** Live indexing, Find Anything, AI Port detections and speech segments have been observed on hardware. The add-ons are experimental. Scheduling gains, continuous recording, face matching, ReID and plate recognition accuracy still need validation.
 
 ## Recovery and privacy

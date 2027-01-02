@@ -14,7 +14,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -32,10 +32,18 @@ launch(){
    echo "25) Live dashboard"
    echo "26) Vision status    27) Compare FP32 and INT8 (test only)"
    echo "28) Memory mode on   29) Memory mode off"
+   echo "30) Backport status  31) Apply backport  32) Restore pre-backport sources"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
   read -r -p 'Selection (Enter to quit): ' choice </dev/tty
+ fi
+ if [[ -e $base/backport-original.json ]]; then
+  case $choice in
+   10|12|16|18|20|22|23|24|low-power|low-power-off|adaptive-enable|adaptive-off|lpr-enable|lpr-off|lpr-au|lpr-monitor)
+    echo 'Use backport-off before changing low-power, scheduler or plate patches. Reapply afterwards.' >&2
+    return 1;;
+  esac
  fi
  if [[ -e $base/lpr-original.json ]]; then
   case $choice in
@@ -45,6 +53,11 @@ launch(){
   esac
  fi
  case $choice in
+  30|backport-status) python3 -B "$stage/backport.py" status;;
+  31|backport-on)
+   if confirm 'Apply experimental camera, LPR and privacy updates and restart Keystone?'; then python3 -B "$stage/backport.py" on; fi;;
+  32|backport-off)
+   if confirm 'Restore pre-backport sources and restart Keystone?'; then python3 -B "$stage/backport.py" off; fi;;
   26|vision-status) python3 -B "$stage/vision.py" vision-status;;
   27|vision-test)
    if confirm 'Run synthetic CPU comparison? Downloads 11.9 MB. No restart.'; then python3 -B "$stage/vision.py" vision-test; fi;;

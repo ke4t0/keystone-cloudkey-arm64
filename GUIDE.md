@@ -20,6 +20,34 @@ Run the launcher again whenever you want to change a setting. Enabling or restor
 | Live dashboard | **25** Read-only status | Shows memory, CPU frequency ceiling, queues, camera counters and LPR results every five seconds. Exit with Ctrl+C. |
 | Vision | **26** Status · **27** Compare | Synthetic FP32 and INT8 test only. Live search keeps FP32. |
 | [Memory mode](#memory-mode) | **28** Enable · **29** Restore | Unloads idle search text and reduces batch sizes. Both actions restart Keystone. |
+| [Camera and plate backport](#camera-and-plate-backport) | **30** Check · **31** Apply · **32** Restore | Experimental. Apply after configuring the other add-ons. |
+
+## Camera and plate backport
+
+Use the current launcher on **one unit first**. Leave the other unit unchanged for comparison. Wait for benchmarks to finish. Select the desired Nano, scheduler and plate profiles before applying the update. No reinstall, new models or database migration are required.
+
+```bash
+bash run.sh backport-status
+bash run.sh backport-on
+bash run.sh backport-status
+bash run.sh low-power-status
+bash run.sh lpr-status
+```
+
+- **30** checks source files against supported hashes. A compatible result means the installer recognises the files. It cannot prove that the camera streams work.
+- **31** applies ONVIF request encoding, RTSP audio/video selection, motion tracking and plate association changes. It defaults ONNX Runtime telemetry to off before importing the runtime. Existing substream and audio retries remain in place.
+- At the parked vehicle prompt, choose **yes** to allow skipping a vehicle name when the same event provides sufficient stationary plate evidence. This affects attribution. It does not improve OCR resolution.
+- At the camera prompts, choose **yes** for one active entrance camera to try a 0.75 second interval while a person lacks a face capture. Protect face detection and the local recogniser must already be active. The interval depends on available frames. This can increase CPU use. Press Enter to retain existing settings. These choices leave YAML unchanged.
+- After restart, check both search and camera events in Protect. Compare frame progress, dropped frames, parked and moving vehicles, and short walk-throughs under similar conditions. Test a search and speech event if enabled. Startup checks cannot measure detection accuracy.
+- **32** or `bash run.sh backport-off` restores the saved sources and restarts Keystone. Restore before changing the three overlapping profiles or selecting different backport options. Use the same launcher throughout. If installation is interrupted, use **32** to recover. Unknown file edits stop restoration to avoid overwriting them. Keep the local backup private.
+
+Activation compiles the patched files in the installed Python environment before writing. It waits up to three minutes for control, search, previously active cameras and enabled services. A failed activation attempts to restore the originals and verify the restart. The base application version stays unchanged.
+
+### Source and attribution
+
+These are modified excerpts of [seeARMS/Keystone](https://github.com/seeARMS/keystone/tree/42e93f226957f624bb2a031baa59ea9f8482ecb5) adapted to the pinned CloudKey source. Changes include [plate ownership](https://github.com/seeARMS/keystone/pull/551), [stream timing](https://github.com/seeARMS/keystone/pull/556), [ONVIF](https://github.com/seeARMS/keystone/pull/567), [brief face capture](https://github.com/seeARMS/keystone/pull/504) with the matching detector and [telemetry defaults](https://github.com/seeARMS/keystone/pull/572). The launcher includes the upstream [licence](upstream/LICENSE) and [notices](upstream/NOTICE).
+
+The [patch manifest](src/backport.json) records line edits and separate input and output SHA-256 hashes for each supported file variant. Offsets are zero-based. Each edit specifies a line count to remove and replacement text. The enumerated OCR loop uses a variant-specific replacement to retain diagnostics. To verify all combinations with Python 3.12, run `python3 -B tests/backport-source.py /path/to/keystone-cloudkey` against the [pinned checkout](https://github.com/sdona49/keystone-cloudkey/tree/4c6d2d1d0a12bfc442b80844edbfbf0043cfdfbd).
 
 ## Manual installation via SCP
 

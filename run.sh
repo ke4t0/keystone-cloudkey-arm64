@@ -4,6 +4,7 @@ set -euo pipefail
 stage=$(mktemp -d /tmp/keystone.XXXXXXXX)
 trap 'rm -rf -- "$stage"' EXIT
 stage_files(){
+mkdir -p "$stage/upstream"
 cat > "$stage/install.sh" <<'KS_SCRIPT'
 #!/bin/bash
 # Experimental UCKP native ARM64 0.1.15 port. Run from a saved file as root.
@@ -1882,6 +1883,1924 @@ for image in samples*2:
 print(json.dumps(dict(medianMs=round(statistics.median(times),2),vectors=rows[:4])))
 KS_SCRIPT
 echo "d84b8a41fe8e9698f97f5a041a080491659089d5edb9e598a45ab7013bb9fc8a  $stage/vision_probe.py" | sha256sum -c --status
+cat > "$stage/backport.py" <<'KS_SCRIPT'
+"""Optional, hash-locked CloudKey backport of selected seeARMS/Keystone changes.
+See upstream/NOTICE, upstream/LICENSE and GUIDE.md. No model or database edits.
+"""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+import adaptive as host
+from adaptive import BASE, ROOT, require
+
+DATA = json.loads(Path(__file__).with_name('backport.json').read_bytes())
+SITE = host.WORKER.parent
+BACKUP = BASE / 'backport-original.json'
+
+
+def path(key):
+    if key == 'perception':
+        return SITE.parent / 'keystone_perception/__init__.py'
+    return SITE / (key + '.py')
+
+
+def snapshot():
+    result = {}
+    for key in DATA:
+        f = path(key)
+        require(f.resolve() == f and f.is_file(), 'Unexpected source path for ' + key)
+        result[key] = f.read_bytes().decode()
+    return result
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def transform(key, source):
+    spec = DATA[key]
+    variant = spec['inputs'].get(digest(source))
+    require(variant, 'Unsupported ' + key + ' source. No change. Check installed add-ons.')
+    expected, offsets = variant
+    lines = source.splitlines(keepends=True)
+    require(len(spec['edits']) == len(offsets), 'Incomplete patch.')
+    for pos, (count, replacement) in reversed(list(zip(offsets, spec['edits']))):
+        if isinstance(pos, list):  # OCR counters enumerate reads in the enhanced profile
+            pos, replacement = pos
+        lines[pos:pos+count] = [replacement]
+    output = ''.join(lines)
+    require(digest(output) == expected, 'Output checksum mismatch for ' + key)
+    return output + '\n# Modified for CloudKey ARM64 with selected seeARMS/Keystone backports.\n'
+
+
+def prepare(original, stationary, cameras):
+    require(set(original) == set(DATA) and type(stationary) is bool and isinstance(cameras,list)
+            and all(re.fullmatch('[A-Fa-f0-9]{12}', c) for c in cameras), 'Invalid backup or camera selection.')
+    target = {k:transform(k,source) for k,source in original.items()}
+    # Keep local settings out of config.yaml so earlier add-on backups remain valid.
+    anchor = '    if not use_env:\n        return cfg.resolve_defaults()'
+    options = ''
+    if stationary:
+        options += '    cfg.lpr.stationary_apply_to_protect = True\n'
+    if cameras:
+        options += f'''    for device in {cameras!r}:
+        context = lookup_camera_config(cfg.cameras, device)
+        if context is None:
+            context = cfg.cameras[device] = CameraContextConfig()
+        context.face_scan_interval_until_face = 0.75
+'''
+    target['config'] = host.lib['replace_one'](target['config'],anchor,options+anchor)
+    return target
+
+
+def choose(before):
+    cameras = []
+    with open('/dev/tty','r') as tty:
+        def ask(question):
+            print(question,end=' ',file=sys.stderr,flush=True)
+            answer = tty.readline()
+            require(answer, 'Cancelled.')
+            return answer.strip().lower()
+        stationary = ask('Filter parked vehicle names using same-event evidence? [y/N]') in ('y','yes')
+        for num,c in enumerate(before.get('aiport',{}).get('pairedCameras',[]),1):
+            device = c.get('deviceId','')
+            if not re.fullmatch('[A-Fa-f0-9]{12}',device) or c.get('analyzerStalled'):
+                continue
+            if ask(f'Faster face scans on camera {num} (ending {device[-4:]})? Extra CPU use. [y/N]') in ('y','yes'):
+                cameras.append(device)
+    return stationary,cameras
+
+
+def healthy(before,current):
+    if not host.connections_ready(before,current):
+        return False
+    for section,key in [('lpr','ready'), ('faces','ready'), ('worker','adaptive'),
+                        ('embeddings','cloudkeyMemory'), ('aiport','adopted')]:
+        if before.get(section,{}).get(key) and not current.get(section,{}).get(key):
+            return False
+    for key in ('visionModel','modelProfile'):
+        old = before.get('embeddings',{}).get(key)
+        if old and current.get('embeddings',{}).get(key) != old:
+            return False
+    diag = before.get('lpr',{}).get('plateDiagnostics') or {}
+    new = current.get('lpr',{}).get('plateDiagnostics') or {}
+    return all(diag.get(k)==new.get(k) for k in ('enhanced','australian'))
+
+
+def check_compile(files):
+    subprocess.run(['chroot',str(ROOT),'/usr/local/bin/python3','-I','-B','-S','-c',
+                    'import json,sys\nfor k,v in json.load(sys.stdin).items(): compile(v,k,"exec")'],
+                   input=json.dumps(files).encode(),check=True,timeout=60)
+
+
+def write_files(old,new):
+    for k in DATA:
+        if old[k] != new[k]:
+            require(path(k).read_bytes()==old[k].encode(), 'Concurrent edit to '+k)
+            host.atomic(path(k),new[k].encode(),0o644)
+
+
+def verify(before):
+    deadline = time.monotonic()+180
+    while time.monotonic()<deadline:
+        time.sleep(5)
+        try:
+            if healthy(before,host.status()):
+                return
+        except (KeyError,ValueError,OSError,subprocess.SubprocessError):
+            continue
+    raise RuntimeError('Keystone did not pass the post-restart health checks.')
+
+
+def apply(mode):
+    require(not BACKUP.is_symlink(),'Unexpected backup path.')
+    current = snapshot()
+    saved = BACKUP.exists()
+    if saved:
+        obj = json.loads(BACKUP.read_bytes())
+        original,stationary,cameras = obj['source'],obj['stationary'],obj['cameras']
+    else:
+        original,stationary,cameras = current,False,[]
+    target = prepare(original,stationary,cameras)
+    require(all(current[k] in (original[k],target[k]) for k in DATA),'Unrecognised edit. Refusing overwrite.')
+    if mode=='status':
+        state = 'installed' if current==target else 'restore needed' if saved else 'compatible'
+        print('Backport files:',state,'| modules checked:',len(DATA))
+        if saved:
+            print('Stationary filter requested:',stationary,'| faster face scans requested:',len(cameras))
+        return
+    require((mode=='off' and saved) or (mode=='on' and not saved),
+            'Use backport-status to check the current installation.')
+    try:
+        before = host.status()
+    except (OSError,ValueError,subprocess.SubprocessError):
+        if not saved:
+            raise
+        before = {}
+    if not saved:
+        require(before['control']['connected'] and before['search']['connected'], 'Reconnect Keystone first.')
+        stationary,cameras = choose(before)
+        target = prepare(original,stationary,cameras)
+    desired = original if saved else target
+    check_compile(desired)
+    require(snapshot()==current,'Source changed during checks.')
+    if not saved:
+        host.atomic(BACKUP,json.dumps(dict(source=original,stationary=stationary,cameras=cameras)).encode(),0o600)
+    print('Restarting Keystone and checking connections and active cameras.',flush=True)
+    try:
+        write_files(current,desired)
+        host.restart()
+        verify(before)
+    except BaseException:
+        if not saved:
+            print('Activation failed. Restoring original files.',file=sys.stderr)
+            partial = snapshot()
+            require(all(partial[k] in (original[k],target[k]) for k in DATA),'Concurrent edits. Backup retained.')
+            write_files(partial,original)
+            host.restart()
+            verify(before)
+            BACKUP.unlink()
+            print('Original service restored.',file=sys.stderr)
+        else:
+            print('Backup retained. Retry backport-off after checking Keystone.',file=sys.stderr)
+        raise
+    if saved:
+        BACKUP.unlink()
+    print('Restored original sources.' if saved else 'Backport installed. Health checks passed.')
+
+
+if __name__=='__main__':
+    try:
+        require(os.geteuid()==0 and BASE.resolve()==BASE and BASE.stat().st_uid==0 and
+                BASE.stat().st_mode & 0o777==0o700 and (BASE/'ready').is_file(),'Expected installed system.')
+        with open('/run/ks64lab.lock','a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            apply(sys.argv[1])
+    except (OSError,ValueError,KeyError,RuntimeError,subprocess.SubprocessError) as exc:
+        sys.exit(str(exc))
+KS_SCRIPT
+echo "0edf5ff80496d1253c40325a30a5267212ac6f5c3f6455c763502a2b0c09508c  $stage/backport.py" | sha256sum -c --status
+cat > "$stage/backport.json" <<'KS_SCRIPT'
+{
+ "__init__": {
+  "edits": [
+   [
+    0,
+    "\nimport os\n\n# ONNX Runtime reads this setting at import time.\nos.environ.setdefault(\"ORT_DISABLE_TELEMETRY\", \"1\")\n"
+   ]
+  ],
+  "inputs": {
+   "45a72c807755c853645d0a1163e5319a659d511813649a2c7069e4fff147b759": [
+    "9fee08c2679ee717622e337cb67720280990986921b1aaf48e37d215519d27c4",
+    [
+     1
+    ]
+   ]
+  }
+ },
+ "aiport": {
+  "edits": [
+   [
+    0,
+    "    BackgroundFixture,\n"
+   ],
+   [
+    0,
+    "    FACE_SCAN_INTERVAL_S,\n"
+   ],
+   [
+    0,
+    "from .native_face import PERSON_LINK_MIN_CONTAINMENT, ReportedFace, face_containment, is_new_face\n"
+   ],
+   [
+    0,
+    "    # The same two clocks for the last scan that reported every face, and faces reported since\n    last_face_report: tuple[float, int | None] = (0.0, None)\n    reported_faces: list[ReportedFace] = field(default_factory=list)\n"
+   ],
+   [
+    2,
+    ""
+   ],
+   [
+    0,
+    "\n\n# A face box can stick out of its own person's box by about this share, so an overlapping ignored\n# person must contain clearly more of the face to claim it.\nIGNORED_PERSON_FACE_MARGIN = 0.2\n\n\ndef faces_of_tracked_persons(\n    faces: list[DetectedFace], tracked: list[Any], ignored: list[Any], *, strict: bool\n) -> list[DetectedFace]:\n    \"\"\"Drop faces that lie only on ignored people.\n\n    ``strict`` also drops faces on nobody, and overlapped faces that clearly fit an ignored person better.\n    \"\"\"\n\n    def fit(face: DetectedFace, dets: list[Any]) -> float:\n        boxes = (d.box_1000 for d in dets if d.object_type == \"person\")\n        return max((face_containment(face.box_1000(), box) for box in boxes), default=0.0)\n\n    kept = []\n    for face in faces:\n        own, other = fit(face, tracked), fit(face, ignored)\n        on_tracked = own >= PERSON_LINK_MIN_CONTAINMENT\n        if strict:\n            keep = on_tracked and other <= own + IGNORED_PERSON_FACE_MARGIN\n        else:\n            keep = on_tracked or other < PERSON_LINK_MIN_CONTAINMENT\n        if keep:\n            kept.append(face)\n    return kept\n"
+   ],
+   [
+    0,
+    "        for cam in self._cameras.values():\n            if cam.tracker is not None:\n                cam.tracker.face_confirms_person = self._camera_face_confirms_person(cam.device_id)\n"
+   ],
+   [
+    0,
+    "\n    def _camera_face_scan_interval_until_face(self, device_id: str) -> float | None:\n        for entry in self._camera_config_entries(device_id):\n            if entry.face_scan_interval_until_face is not None:\n                return entry.face_scan_interval_until_face\n        return None\n\n    def _camera_face_confirms_person(self, device_id: str) -> bool:\n        for entry in self._camera_config_entries(device_id):\n            if entry.face_confirms_person is not None:\n                return entry.face_confirms_person\n        return False\n"
+   ],
+   [
+    0,
+    "                face_confirms_person=self._camera_face_confirms_person(cam.device_id),\n"
+   ],
+   [
+    1,
+    "    def _face_scan_enabled(self, cam: PairedCameraState) -> bool:\n        recognizer = self.face_recognizer\n        return bool(\n            recognizer is not None\n            and self.native_faces_enabled\n            and recognizer.ready\n            and \"face\" in cam.enabled_types\n            and cam.tracker is not None\n        )\n\n    def _face_scan_due(\n        self,\n        cam: PairedCameraState,\n        now_mono: float,\n        interval: float,\n        last: tuple[float, int | None] | None = None,\n    ) -> bool:\n"
+   ],
+   [
+    1,
+    "        last_mono, last_frame = last or (cam.last_face_scan, cam.last_face_scan_frame)\n        if interval <= 0.0 or now_mono - last_mono >= interval:\n"
+   ],
+   [
+    1,
+    "        if last_frame is None or cam.frames_analyzed <= last_frame:\n"
+   ],
+   [
+    1,
+    "        return (cam.frames_analyzed - last_frame) >= stride\n"
+   ],
+   [
+    1,
+    "        self, cam: PairedCameraState, dets: list[Any], frame: bytes, now_mono: float, **observation: Any\n"
+   ],
+   [
+    9,
+    "        \"\"\"Throttled native face extraction while a person is visible (shared FaceRecognizer).\n\n        ``observation`` holds the other ``SmartDetectTracker.update`` arguments for this frame.\n        \"\"\"\n        if not self._face_scan_enabled(cam):\n"
+   ],
+   [
+    1,
+    "        recognizer, tracker = self.face_recognizer, cam.tracker\n        assert recognizer is not None and tracker is not None\n        until_face = self._camera_face_scan_interval_until_face(cam.device_id)\n        brief_capture = \"person\" in tracker.allowed_types and (\n            until_face is not None or tracker.face_confirms_person\n        )\n        regions = person_face_regions([d for d in dets if tracker.tracks_detection(d)] if brief_capture else dets)\n"
+   ],
+   [
+    1,
+    "        interval = FACE_SCAN_INTERVAL_S if until_face is None else until_face\n        if not self._face_scan_due(cam, now_mono, interval):\n"
+   ],
+   [
+    2,
+    "        if not (brief_capture and tracker.has_unfaced_person(dets, frame, **observation)):\n            if not self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S):\n                return None\n            if not tracker.needs_face_scan():\n                return None  # every visible person already has a sharp frontal face this event\n"
+   ],
+   [
+    0,
+    "        if not self._face_scan_enabled(cam):\n            return None  # Face was turned off during inference\n        # The detector also searches the full frame, so drop faces of people the tracker ignores.\n        tracked = [d for d in dets if tracker.tracks_detection(d)]\n        ignored = [d for d in dets if tracker.ignores_person(d)]\n        found = faces = faces_of_tracked_persons(faces, tracked, ignored, strict=brief_capture)\n        if brief_capture:\n            # Faster scans keep finding the same people; report each face once per normal interval.\n            if self._face_scan_due(cam, now_mono, FACE_SCAN_INTERVAL_S, cam.last_face_report):\n                if faces:\n                    cam.last_face_report = (now_mono, cam.frames_analyzed)\n                    cam.reported_faces.clear()\n            else:\n                faces = [face for face in faces if is_new_face(face, cam.reported_faces)]\n            for face in faces:\n                if face.embedding is not None:\n                    name = face.match.name if face.match is not None else None\n                    cam.reported_faces.append((name, face.embedding))\n"
+   ],
+   [
+    1,
+    "        return found\n"
+   ],
+   [
+    1,
+    "    ) -> tuple[list[Detection], list[BackgroundFixture] | None]:\n"
+   ],
+   [
+    1,
+    "        detect_with_fixtures = getattr(self.detector, \"detect_with_fixtures\", None)\n        if detect_with_fixtures is not None:\n            detections, fixtures = await detect_with_fixtures(frame, confidence_threshold=threshold)\n        else:\n            detections = await self.detector.detect(frame, confidence_threshold=threshold)\n            fixtures = None\n"
+   ],
+   [
+    1,
+    "        return detections, fixtures\n"
+   ],
+   [
+    2,
+    "                                    dets, seed_fixtures = await self._detect_objects(\n                                        cam, frame, now_mono, animal_decisions\n                                    )\n                                cam.tracker.seed_baseline(dets, wall_ms=wall_ms, fixtures=seed_fixtures or ())\n"
+   ],
+   [
+    0,
+    "                            fixtures: list[BackgroundFixture] | None = None\n"
+   ],
+   [
+    1,
+    "                                dets, fixtures = await self._detect_objects(\n                                    cam, frame, now_mono, animal_decisions, crops\n                                )\n"
+   ],
+   [
+    1,
+    "                                faces = await self._maybe_scan_faces(\n                                    cam,\n                                    all_dets,\n                                    snapshot_frame,\n                                    now_mono,\n                                    wall_ms=wall_ms,\n                                    stream_ms=stream_ms,\n                                    clock_epoch=clock_epoch,\n                                    frame_timeline_ms=round(cam.analyzer_timeline_ms),\n                                    camera_source=cam.has_selected_motion_subscription,\n                                    box_motion_fn=motion_gate.box_has_motion,\n                                    box_foreground_fn=motion_gate.box_foreground,\n                                    fixtures=fixtures,\n                                )\n"
+   ],
+   [
+    0,
+    "                                if faces and not self._face_scan_enabled(cam):\n                                    faces = None\n"
+   ],
+   [
+    1,
+    "                                box_foreground_fn=motion_gate.box_foreground,\n"
+   ],
+   [
+    0,
+    "                                fixtures=fixtures,\n"
+   ]
+  ],
+  "inputs": {
+   "524ab9d0dde6fc8950b9ac9eb492e682be46b2fc03517ab10b274a616b66220d": [
+    "8cb973fee2856e9d435172cb83ddc4733941a5ed134bf33b155a183334bc552e",
+    [
+     56,
+     95,
+     110,
+     324,
+     407,
+     462,
+     1165,
+     1183,
+     3580,
+     4118,
+     4120,
+     4122,
+     4126,
+     4129,
+     4131,
+     4141,
+     4144,
+     4146,
+     4158,
+     4195,
+     4435,
+     4438,
+     4454,
+     4970,
+     5048,
+     5078,
+     5112,
+     5122,
+     5131,
+     5133
+    ]
+   ],
+   "8fa472060bb205e54748b40480bcc9d920ede94bd6372246b1a65898c5316f1a": [
+    "45d6db795e1f11d59f18f6e3e66cce785c375b340c5a9bc867004021ac706ff6",
+    [
+     56,
+     95,
+     110,
+     324,
+     407,
+     462,
+     1165,
+     1183,
+     3580,
+     4118,
+     4120,
+     4122,
+     4126,
+     4129,
+     4131,
+     4141,
+     4144,
+     4146,
+     4158,
+     4195,
+     4438,
+     4441,
+     4457,
+     4973,
+     5051,
+     5081,
+     5115,
+     5127,
+     5136,
+     5138
+    ]
+   ],
+   "9872e67cc22ae72b8f7f00537a2148f8e49bd7a6976c9de5642f724924ce82a9": [
+    "8bf1ecd2b794f19266193f38a22d8a8e7868c27b0ee9477e997bb7c405323507",
+    [
+     56,
+     95,
+     110,
+     321,
+     404,
+     459,
+     1162,
+     1180,
+     3572,
+     4110,
+     4112,
+     4114,
+     4118,
+     4121,
+     4123,
+     4133,
+     4136,
+     4138,
+     4150,
+     4187,
+     4427,
+     4430,
+     4446,
+     4933,
+     5011,
+     5041,
+     5075,
+     5085,
+     5094,
+     5096
+    ]
+   ],
+   "73bf8c68e7e5ba3a49933f0aae259f1e810451847602ec62ace8d5d279fc894b": [
+    "96c57a48f89a8be28a8dcc125eaff1aa03fb299ccbc53479a07e48d839e3b924",
+    [
+     56,
+     95,
+     110,
+     321,
+     404,
+     459,
+     1162,
+     1180,
+     3572,
+     4110,
+     4112,
+     4114,
+     4118,
+     4121,
+     4123,
+     4133,
+     4136,
+     4138,
+     4150,
+     4187,
+     4430,
+     4433,
+     4449,
+     4936,
+     5014,
+     5044,
+     5078,
+     5090,
+     5099,
+     5101
+    ]
+   ]
+  }
+ },
+ "aiport_detector": {
+  "edits": [
+   [
+    0,
+    "from enum import Enum\n"
+   ],
+   [
+    1,
+    "from .native_face import (\n    build_face_track_attributes,\n    face_containment,\n    face_mask,\n    link_person_tracker,\n)\n"
+   ],
+   [
+    0,
+    "# Non-Protect COCO fixtures that can sway in wind or IR and intermittently flip to person/animal\n# detections (e.g. closed patio umbrellas, potted plants, chairs, fire hydrants). Only persistent\n# stationary sightings are registered, so carried items (handheld umbrellas) never suppress people.\n_COCO_BACKGROUND_FIXTURES: dict[int, str] = {\n    10: \"fire hydrant\",\n    11: \"stop sign\",\n    12: \"parking meter\",\n    13: \"bench\",\n    25: \"umbrella\",\n    56: \"chair\",\n    57: \"couch\",\n    58: \"potted plant\",\n    60: \"dining table\",\n    75: \"vase\",\n}\n_FIXTURE_MIN_CONFIDENCE = 0.45\n_FIXTURE_PROMOTE_HITS = 3\n_FIXTURE_PROMOTE_MS = 4_000\n_FIXTURE_MATCH_IOU = 0.35\n_FIXTURE_OVERLAP_IOU = 0.30\n_FIXTURE_CLEAR_IOU = 0.25\n_FIXTURE_UNPROMOTED_EXPIRE_FRAMES = 3\n_FIXTURE_UNPROMOTED_EXPIRE_MS = 15_000\n_FIXTURE_PERSISTENT_EXPIRE_FRAMES = 30\n_FIXTURE_PERSISTENT_EXPIRE_MS = 300_000\n_FIXTURE_MAX_COUNT = 32\n_PERSON_MOVE_SIZE_FRAC = 0.35\n_PERSON_MOVE_SCALE_RATIO = 1.25\n_STATIONARY_ANCHOR_MATCH_IOU = 0.45\n_STATIONARY_ANCHOR_TTL_MS = 900_000\n_STATIONARY_ANCHOR_MAX_COUNT = 32\n_SUPPRESSIBLE_OBJECT_TYPES = frozenset({\"person\", \"animal\"})\n\n\n@dataclass(frozen=True)\nclass BackgroundFixture:\n    label: str\n    confidence: float\n    box_norm: Box\n\n"
+   ],
+   [
+    0,
+    "\n\ndef _cleared_suppress_box(suppress_box: Box, box: Box) -> bool:\n    \"\"\"True once ``box`` has genuinely translated clear of a fixture or unmoved hotspot.\"\"\"\n    if _iou_norm(suppress_box, box) >= _FIXTURE_CLEAR_IOU:\n        return False\n    cx = (box[0] + box[2]) * 0.5\n    cy = (box[1] + box[3]) * 0.5\n    return not (\n        suppress_box[0] <= cx <= suppress_box[2]\n        and suppress_box[1] <= cy <= suppress_box[3]\n    )\n\n\ndef _bounded_envelope(anchor: Box, envelope: Box, box: Box) -> Box:\n    \"\"\"Expand a fixture's sway envelope by ``box``, clamped near ``anchor`` so it never creeps.\"\"\"\n    aw = anchor[2] - anchor[0]\n    ah = anchor[3] - anchor[1]\n    return (\n        max(0.0, anchor[0] - 0.5 * aw, min(envelope[0], box[0])),\n        max(0.0, anchor[1] - 0.3 * ah, min(envelope[1], box[1])),\n        min(1.0, anchor[2] + 0.5 * aw, max(envelope[2], box[2])),\n        min(1.0, anchor[3] + 0.3 * ah, max(envelope[3], box[3])),\n    )\n"
+   ],
+   [
+    0,
+    "    async def detect_with_fixtures(\n        self,\n        image_bytes: bytes,\n        *,\n        confidence_threshold: float | Mapping[str, float] | None = None,\n    ) -> tuple[list[Detection], list[BackgroundFixture]]:\n        await self.prepare()\n        return await asyncio.to_thread(\n            self._detect_with_fixtures_sync, image_bytes, confidence_threshold=confidence_threshold\n        )\n\n"
+   ],
+   [
+    0,
+    "        return self._run_image(image_bytes, confidence_threshold=confidence_threshold, include_fixtures=False)[0]\n\n    def _detect_with_fixtures_sync(\n        self,\n        image_bytes: bytes,\n        *,\n        confidence_threshold: float | Mapping[str, float] | None = None,\n    ) -> tuple[list[Detection], list[BackgroundFixture]]:\n        return self._run_image(image_bytes, confidence_threshold=confidence_threshold, include_fixtures=True)\n\n    def _run_image(\n        self,\n        image_bytes: bytes,\n        *,\n        confidence_threshold: float | Mapping[str, float] | None = None,\n        include_fixtures: bool = False,\n    ) -> tuple[list[Detection], list[BackgroundFixture]]:\n"
+   ],
+   [
+    2,
+    "        return self._detections_with_fixtures(\n            rgb,\n            (0, 0, *rgb.size),\n            rgb.size,\n            confidence_threshold=confidence_threshold,\n            include_fixtures=include_fixtures,\n"
+   ],
+   [
+    0,
+    "        detections, _ = self._detections_with_fixtures(\n            image,\n            bounds,\n            size,\n            from_crop=from_crop,\n            confidence_threshold=confidence_threshold,\n            include_fixtures=False,\n        )\n        return detections\n\n    def _detections_with_fixtures(\n        self,\n        image: Image.Image,\n        bounds: tuple[int, int, int, int],\n        size: tuple[int, int],\n        *,\n        from_crop: bool = False,\n        confidence_threshold: float | Mapping[str, float] | None = None,\n        include_fixtures: bool = False,\n    ) -> tuple[list[Detection], list[BackgroundFixture]]:\n        \"\"\"Run YOLOX on ``image``, returning target detections and optional background fixtures.\"\"\"\n"
+   ],
+   [
+    1,
+    "            return [], []\n"
+   ],
+   [
+    0,
+    "        anchor_floor = min(floor, _FIXTURE_MIN_CONFIDENCE) if include_fixtures else floor\n"
+   ],
+   [
+    1,
+    "        anchors = np.flatnonzero(raw[0, :, 4] >= anchor_floor)\n"
+   ],
+   [
+    1,
+    "            return [], []\n"
+   ],
+   [
+    1,
+    "        mask = scores >= anchor_floor\n"
+   ],
+   [
+    1,
+    "            return [], []\n"
+   ],
+   [
+    0,
+    "        fixtures: list[BackgroundFixture] = []\n"
+   ],
+   [
+    0,
+    "        fixture_grouped: dict[str, list[int]] = {}\n        score_dtype = scores_f.dtype.type\n"
+   ],
+   [
+    5,
+    "            if mapped is not None:\n                obj_type = mapped[0]\n                cutoff = (\n                    threshold.get(obj_type, self.confidence_threshold)\n                    if isinstance(threshold, Mapping)\n                    else floor\n                )\n"
+   ],
+   [
+    1,
+    "                if scores_f[idx] < score_dtype(cutoff):\n"
+   ],
+   [
+    1,
+    "                grouped.setdefault(obj_type, []).append(idx)\n            elif include_fixtures and (fixture_label := _COCO_BACKGROUND_FIXTURES.get(cid)) is not None:\n                if scores_f[idx] >= score_dtype(_FIXTURE_MIN_CONFIDENCE):\n                    fixture_grouped.setdefault(fixture_label, []).append(idx)\n"
+   ],
+   [
+    9,
+    "        def _iter_nms_boxes(\n            groups: Mapping[str, list[int]],\n        ) -> list[tuple[str, int, Box]]:\n            accepted: list[tuple[str, int, Box]] = []\n            for label, indices in groups.items():\n                idx_arr = np.array(indices, dtype=np.int64)\n                keep = _nms(boxes_xyxy[idx_arr], scores_f[idx_arr], self.nms_threshold)\n                for k in keep:\n                    orig_idx = int(idx_arr[k])\n                    bx1, by1, bx2, by2 = boxes_xyxy[orig_idx].tolist()\n                    if (bx2 - bx1) < min_side_px or (by2 - by1) < min_side_px:\n                        continue\n                    if (\n                        (left > 0 and bx1 <= margin)\n                        or (top > 0 and by1 <= margin)\n"
+   ],
+   [
+    15,
+    "                        or (bottom < orig_h and by2 >= crop_h - margin)\n                    ):\n                        continue  # cut by a crop edge inside the frame\n                    accepted.append(\n                        (label, orig_idx, ((bx1 + left) / orig_w, (by1 + top) / orig_h, (bx2 + left) / orig_w, (by2 + top) / orig_h))\n"
+   ],
+   [
+    0,
+    "            return accepted\n\n        for obj_type, orig_idx, box_norm in _iter_nms_boxes(grouped):\n            _, subtype = _COCO_TO_PROTECT[int(cls_f[orig_idx])]\n            out.append(\n                Detection(\n                    object_type=obj_type,\n                    confidence=float(scores_f[orig_idx]),\n                    box_1000=box_norm_to_1000(box_norm),\n                    box_norm=box_norm,\n                    vehicle_type=subtype if obj_type == \"vehicle\" else None,\n                    subclass=subtype if obj_type == \"animal\" else None,\n                    from_crop=from_crop,\n"
+   ],
+   [
+    1,
+    "            )\n\n        for fixture_label, orig_idx, box_norm in _iter_nms_boxes(fixture_grouped):\n            fixtures.append(\n                BackgroundFixture(\n                    label=fixture_label,\n                    confidence=float(scores_f[orig_idx]),\n                    box_norm=box_norm,\n                )\n            )\n        return out, fixtures\n"
+   ],
+   [
+    0,
+    "class ForegroundLevel(Enum):\n    \"\"\"Strength of interior foreground contrast against the static background model.\"\"\"\n\n    NONE = \"none\"\n    PARTIAL = \"partial\"\n    STRONG = \"strong\"\n\n\ndef _foreground_level(\n    box_foreground_fn: Callable[[Box], bool | ForegroundLevel] | None,\n    box_norm: Box,\n    *,\n    exempt: bool,\n) -> ForegroundLevel:\n    if exempt or box_foreground_fn is None:\n        return ForegroundLevel.STRONG\n    result = box_foreground_fn(box_norm)\n    if isinstance(result, ForegroundLevel):\n        return result\n    return ForegroundLevel.STRONG if result else ForegroundLevel.NONE\n\n\n_MIN_REFERENCE_FRAMES = 4\n_FLAT_FRAME_STD = 3.0  # a gray or black decoder frame has no scene detail to compare with\n_MIN_REFERENCE_GAIN = 0.5  # exposure matching to a broken frame flattens the background\n\n\n"
+   ],
+   [
+    0,
+    "        self._reference_frames: int = 0  # frames compared since the background was last unusable\n\n    @property\n    def has_reference(self) -> bool:\n        \"\"\"True once the background has settled after a start, a flat frame or a scene transition.\n\n        Against a gray decoder frame, or one taken halfway through an IR switch, everything in the\n        next frame looks like foreground.\n        \"\"\"\n        return not self.scene_transition and self._reference_frames >= _MIN_REFERENCE_FRAMES\n"
+   ],
+   [
+    0,
+    "        if self.scene_transition:\n            self._reference_frames = 0\n"
+   ],
+   [
+    0,
+    "        usable = gain >= _MIN_REFERENCE_GAIN and gray.std() >= _FLAT_FRAME_STD\n        self._reference_frames = self._reference_frames + 1 if usable else 0\n"
+   ],
+   [
+    0,
+    "    def box_foreground(\n        self,\n        box_norm: tuple[float, float, float, float],\n        *,\n        pixel_delta: float = 14.0,\n        min_core_fraction: float = 0.35,\n        min_core_median: float = 8.0,\n    ) -> ForegroundLevel:\n        \"\"\"Classify how strongly the interior core of box_norm differs from the static background.\"\"\"\n        if self.scene_transition:\n            return ForegroundLevel.NONE\n        delta = self._last_bg_delta\n        if delta is None:\n            return ForegroundLevel.STRONG\n        bounds = _roi_bounds(delta.shape, box_norm)\n        x1, y1, x2, y2 = bounds\n        mx = int((x2 - x1) * 0.2)\n        my = int((y2 - y1) * 0.2)\n        interior = np.s_[y1 + my : y2 - my, x1 + mx : x2 - mx]\n        core = delta[interior]\n        # Exclude the candidate so a close-up object cannot cancel its own contrast.\n        bg_shift = _outside_exposure_shift(delta, bounds)\n        core_diff = np.abs(core - bg_shift)\n        strong = float(np.median(core_diff)) >= min_core_median\n        if not strong and float(np.mean(core_diff >= pixel_delta)) < min_core_fraction:\n            return ForegroundLevel.NONE\n        level = ForegroundLevel.STRONG if strong else ForegroundLevel.PARTIAL\n        # Local lighting and haze can change brightness while preserving detail.\n        # Tiny or flat patches can't establish that the background is unchanged.\n        changed = core_diff >= min_core_median\n        count = np.count_nonzero(changed)\n        if self._prev is None or count < 64:\n            return level\n        current = self._prev[interior]\n        background = current - core  # before this frame blended into the background\n        # Check the changed cells separately so a fixed highlight can't hide a real arrival.\n        now, before = (current, background) if count == core.size else (current[changed], background[changed])\n        if min(now.std(), before.std()) < 8.0:\n            return level\n        if count < core.size and np.corrcoef(now, before)[0, 1] < 0.80:\n            return level\n        if np.corrcoef(current.ravel(), background.ravel())[0, 1] < 0.90:\n            return level\n        return ForegroundLevel.NONE\n\n"
+   ],
+   [
+    34,
+    "        return (\n            self.box_foreground(\n                box_norm,\n                pixel_delta=pixel_delta,\n                min_core_fraction=min_core_fraction,\n                min_core_median=min_core_median,\n            )\n            is not ForegroundLevel.NONE\n        )\n"
+   ],
+   [
+    0,
+    "\n\ndef _has_measured_foreground(\n    box_motion_fn: Callable[[tuple[float, float, float, float]], bool] | None,\n    box_foreground_fn: Callable[[tuple[float, float, float, float]], bool | ForegroundLevel] | None,\n) -> bool:\n    \"\"\"True when a foreground comparison with a valid reference is available.\"\"\"\n    if box_foreground_fn is None:\n        return False\n    for fn in (box_motion_fn, box_foreground_fn):\n        owner = getattr(fn, \"__self__\", None)\n        if isinstance(owner, MotionGate) and not owner.has_reference:\n            return False\n    return True\n"
+   ],
+   [
+    0,
+    "    anchored_suppress_box: Box | None = None  # persistent fixture or unmoved hotspot that must be cleared\n    ever_translated: bool = False  # genuinely translated clear of first_box_norm\n"
+   ],
+   [
+    0,
+    "class _Fixture:\n    label: str\n    anchor_box: Box\n    envelope_box: Box\n    first_seen_ms: int\n    last_seen_ms: int\n    hits: int = 1\n    persistent: bool = False\n    absent_frames: int = 0\n\n\n@dataclass\nclass _StationaryAnchor:\n    object_type: str\n    box_norm: Box\n    last_seen_ms: int\n\n\n@dataclass\n"
+   ],
+   [
+    0,
+    "    face_confirms_person: bool = False  # a linked quality face confirms a tentative foreground person track\n"
+   ],
+   [
+    0,
+    "    _fixtures: list[_Fixture] = field(default_factory=list)\n    _stationary_anchors: list[_StationaryAnchor] = field(default_factory=list)\n"
+   ],
+   [
+    0,
+    "    def ignores_person(self, det: Detection) -> bool:\n        \"\"\"True when zones rule out the person ``det``. With Person off, only exclusion zones do.\"\"\"\n        if \"person\" not in self.allowed_types:\n            return self._excluded(det)\n        return not self.tracks_detection(det)\n\n"
+   ],
+   [
+    0,
+    "    def has_unfaced_person(\n        self, detections: list[Detection], frame_bytes: bytes, **observation: Any\n    ) -> bool:\n        \"\"\"Whether this frame will show an active person who has no linked face yet.\n\n        Takes the arguments of ``update`` and runs it on a copy, so arrivals, wakes, returns and\n        fixture suppression are judged as they will be when the frame is tracked. Clocks left out\n        repeat the previous frame's.\n        \"\"\"\n        wall_ms, stream_ms, epoch = self._last_frame_clocks or (0, 0, None)\n        clocks = {\"wall_ms\": wall_ms, \"stream_ms\": stream_ms, \"clock_epoch\": epoch}\n        # Clock epochs compare by identity, and the copy must not publish snapshots.\n        preview = deepcopy(self, {id(epoch): epoch, id(self.snapshots): SnapshotRingBuffer()})\n        preview.update(detections, frame_bytes, **(clocks | observation))\n        return any(\n            tr.object_type == \"person\"\n            and not tr.missed_frames\n            and not tr.stationary\n            and tr.anchored_suppress_box is None\n            and tr.face is None\n            for tr in preview._tracks.values()\n        )\n\n"
+   ],
+   [
+    0,
+    "        foreground_verified: set[int] | frozenset[int] = frozenset(),\n        ignored_persons: Sequence[tuple[int, int, int, int]] = (),\n"
+   ],
+   [
+    0,
+    "            # One partial or unreferenced foreground match can be a spiderweb or codec glitch in\n            # front of a poster, so early confirmation takes strong, measured foreground. A face that\n            # lies at least as fully on an ignored person may be theirs.\n            if (\n                self.face_confirms_person\n                and face.detection.quality_ok\n                and not tr.confirmed\n                and tr.anchored_suppress_box is None\n                and tr.hits >= 1\n                and tr.tracker_id in foreground_verified\n                and all(\n                    face_containment(face.box_1000(), box) < face_containment(face.box_1000(), tr.box_1000)\n                    for box in ignored_persons\n                )\n            ):\n                tr.confirmed = True\n                LOG.debug(\n                    \"AI Port face confirmed tentative person track %d on %s (hits=%d, conf=%.2f, face_q=%d)\",\n                    tr.tracker_id,\n                    self.device_id,\n                    tr.hits,\n                    tr.confidence,\n                    face.quality_score,\n                )\n"
+   ],
+   [
+    2,
+    "    def seed_baseline(\n        self,\n        detections: list[Detection],\n        *,\n        wall_ms: int,\n        fixtures: Sequence[BackgroundFixture] = (),\n    ) -> None:\n        \"\"\"Seed pre-existing objects on startup as stationary so parked cars and fixtures do not alert.\"\"\"\n"
+   ],
+   [
+    0,
+    "        for fx in fixtures:\n            if any(_iou_norm(fx.box_norm, det.box_norm) >= 0.25 for det in detections):\n                continue\n            if any(\n                existing.label == fx.label and _iou_norm(existing.anchor_box, fx.box_norm) >= _FIXTURE_MATCH_IOU\n                for existing in self._fixtures\n            ):\n                continue\n            self._fixtures.append(\n                _Fixture(\n                    label=fx.label,\n                    anchor_box=fx.box_norm,\n                    envelope_box=fx.box_norm,\n                    first_seen_ms=wall_ms,\n                    last_seen_ms=wall_ms,\n                    hits=_FIXTURE_PROMOTE_HITS,\n                    persistent=True,\n                )\n            )\n        if len(self._fixtures) > _FIXTURE_MAX_COUNT:\n            del self._fixtures[:-_FIXTURE_MAX_COUNT]\n\n    def _person_translated_beyond_sway(self, anchor: Box, current: Box) -> bool:\n        \"\"\"Whether a narrow person box genuinely translated rather than swaying laterally in place.\"\"\"\n        if _box_center_shift(anchor, current) >= self.stationary_shift:\n            return True\n        if _iou_norm(anchor, current) >= self.stationary_iou:\n            return False\n        ax, ay, asize = box_geometry(anchor, self.frame_aspect)\n        bx, by, bsize = box_geometry(current, self.frame_aspect)\n        dist = math.hypot(bx - ax, by - ay)\n        scale = max(asize, bsize) / max(1e-6, min(asize, bsize))\n        return dist >= _PERSON_MOVE_SIZE_FRAC * max(asize, bsize) or scale >= _PERSON_MOVE_SCALE_RATIO\n\n    def _observe_fixtures(\n        self,\n        fixtures: Sequence[BackgroundFixture],\n        detections: Sequence[Detection],\n        wall_ms: int,\n    ) -> None:\n        \"\"\"Maintain persistent static non-Protect COCO fixtures (e.g. patio umbrellas, chairs).\"\"\"\n        active_subjects = [\n            tr.box_norm\n            for tr in self._tracks.values()\n            if tr.confirmed and not tr.stationary and tr.object_type in _SUPPRESSIBLE_OBJECT_TYPES\n        ]\n        det_subjects = [d.box_norm for d in detections if d.object_type in _SUPPRESSIBLE_OBJECT_TYPES]\n        matched: set[int] = set()\n        added: list[_Fixture] = []\n        for obs in fixtures:\n            best_idx: int | None = None\n            best_iou = 0.0\n            for i, fx in enumerate(self._fixtures):\n                if i in matched or fx.label != obs.label:\n                    continue\n                iou_anchor = _iou_norm(fx.anchor_box, obs.box_norm)\n                if iou_anchor >= _FIXTURE_MATCH_IOU and iou_anchor > best_iou:\n                    best_iou = iou_anchor\n                    best_idx = i\n            overlaps_subject = any(_iou_norm(obs.box_norm, b) >= 0.25 for b in active_subjects)\n            if best_idx is not None:\n                matched.add(best_idx)\n                fx = self._fixtures[best_idx]\n                fx.last_seen_ms = wall_ms\n                fx.absent_frames = 0\n                fx.envelope_box = _bounded_envelope(fx.anchor_box, fx.envelope_box, obs.box_norm)\n                if not fx.persistent and not overlaps_subject:\n                    fx.hits += 1\n                    if fx.hits >= _FIXTURE_PROMOTE_HITS and wall_ms - fx.first_seen_ms >= _FIXTURE_PROMOTE_MS:\n                        fx.persistent = True\n            elif not overlaps_subject:\n                added.append(\n                    _Fixture(\n                        label=obs.label,\n                        anchor_box=obs.box_norm,\n                        envelope_box=obs.box_norm,\n                        first_seen_ms=wall_ms,\n                        last_seen_ms=wall_ms,\n                    )\n                )\n\n        kept: list[_Fixture] = []\n        for i, fx in enumerate(self._fixtures):\n            if i in matched:\n                kept.append(fx)\n                continue\n            # Do not age out a fixture while a person/animal box overlaps it (class flip or occlusion).\n            if any(_iou_norm(fx.envelope_box, b) >= _FIXTURE_OVERLAP_IOU for b in det_subjects):\n                kept.append(fx)\n                continue\n            fx.absent_frames += 1\n            age_ms = wall_ms - fx.last_seen_ms\n            if fx.persistent:\n                if fx.absent_frames >= _FIXTURE_PERSISTENT_EXPIRE_FRAMES and age_ms >= _FIXTURE_PERSISTENT_EXPIRE_MS:\n                    continue\n            elif fx.absent_frames >= _FIXTURE_UNPROMOTED_EXPIRE_FRAMES or age_ms > _FIXTURE_UNPROMOTED_EXPIRE_MS:\n                continue\n            kept.append(fx)\n        kept.extend(added)\n        if len(kept) > _FIXTURE_MAX_COUNT:\n            kept.sort(key=lambda fx: (fx.persistent, fx.last_seen_ms), reverse=True)\n            kept = kept[:_FIXTURE_MAX_COUNT]\n        self._fixtures = kept\n\n    def _record_stationary_anchor(self, tr: _Track, wall_ms: int) -> None:\n        \"\"\"Retain the location of a track that proved stationary without translating or showing a face.\"\"\"\n        if (\n            not tr.stationary\n            or tr.ever_translated\n            or tr.face is not None\n            or tr.object_type not in _SUPPRESSIBLE_OBJECT_TYPES\n        ):\n            return\n        for anchor in self._stationary_anchors:\n            if (\n                anchor.object_type == tr.object_type\n                and _iou_norm(anchor.box_norm, tr.anchor_box_norm) >= _STATIONARY_ANCHOR_MATCH_IOU\n            ):\n                anchor.last_seen_ms = wall_ms\n                return\n        self._stationary_anchors.append(\n            _StationaryAnchor(\n                object_type=tr.object_type,\n                box_norm=tr.anchor_box_norm,\n                last_seen_ms=wall_ms,\n            )\n        )\n        if len(self._stationary_anchors) > _STATIONARY_ANCHOR_MAX_COUNT:\n            self._stationary_anchors.sort(key=lambda a: a.last_seen_ms, reverse=True)\n            self._stationary_anchors = self._stationary_anchors[:_STATIONARY_ANCHOR_MAX_COUNT]\n\n    def _clear_translated_anchors(self, object_type: str, box: Box) -> None:\n        \"\"\"Clear any retained stationary anchor once a real subject translates out or shows a face.\"\"\"\n        self._stationary_anchors = [\n            anchor for anchor in self._stationary_anchors\n            if not (\n                anchor.object_type == object_type\n                and _iou_norm(anchor.box_norm, box) >= _STATIONARY_ANCHOR_MATCH_IOU\n            )\n        ]\n\n    def _suppress_box_for(self, object_type: str, box: Box, wall_ms: int) -> Box | None:\n        \"\"\"Return the persistent fixture or stationary-proven anchor overlapping ``box``, if any.\"\"\"\n        if object_type not in _SUPPRESSIBLE_OBJECT_TYPES:\n            return None\n        for fx in self._fixtures:\n            if not fx.persistent:\n                continue\n            if (\n                _iou_norm(box, fx.anchor_box) >= _FIXTURE_OVERLAP_IOU\n                or _iou_norm(box, fx.envelope_box) >= _FIXTURE_OVERLAP_IOU\n            ):\n                return fx.envelope_box\n        for anchor in self._stationary_anchors:\n            if (\n                anchor.object_type == object_type\n                and wall_ms - anchor.last_seen_ms <= _STATIONARY_ANCHOR_TTL_MS\n                and _iou_norm(box, anchor.box_norm) >= _STATIONARY_ANCHOR_MATCH_IOU\n            ):\n                return anchor.box_norm\n        return None\n"
+   ],
+   [
+    1,
+    "        box_foreground_fn: Callable[[tuple[float, float, float, float]], bool | ForegroundLevel] | None = None,\n"
+   ],
+   [
+    0,
+    "        fixtures: Sequence[BackgroundFixture] | None = None,\n"
+   ],
+   [
+    0,
+    "            for fx in self._fixtures:\n                fx.first_seen_ms += clock_offset_ms\n                fx.last_seen_ms += clock_offset_ms\n            for anchor in self._stationary_anchors:\n                anchor.last_seen_ms += clock_offset_ms\n"
+   ],
+   [
+    0,
+    "        if fixtures is not None:\n            self._observe_fixtures(fixtures, detections, wall_ms)\n        if self._stationary_anchors:\n            self._stationary_anchors = [\n                a for a in self._stationary_anchors if wall_ms - a.last_seen_ms <= _STATIONARY_ANCHOR_TTL_MS\n            ]\n\n"
+   ],
+   [
+    0,
+    "        ignored_persons: list[tuple[int, int, int, int]] = []\n"
+   ],
+   [
+    0,
+    "            elif d.object_type == \"person\":\n                ignored_persons.append(d.box_1000)\n"
+   ],
+   [
+    0,
+    "        fg_measured = _has_measured_foreground(box_motion_fn, box_foreground_fn)\n        foreground_verified: set[int] = set()\n"
+   ],
+   [
+    1,
+    "                    sway_only = (\n                        tr.object_type == \"person\"\n                        and not tr.ever_translated\n                        and not self._person_translated_beyond_sway(tr.anchor_box_norm, det.box_norm)\n                    )\n                    if clip_moving and not resize_only and not sway_only and (\n"
+   ],
+   [
+    0,
+    "                prev_high_conf_fg_person = (\n                    not tr.confirmed\n                    and tr.object_type == \"person\"\n                    and tr.hits >= 1\n                    and tr.confidence >= self.instant_confirm_conf\n                )\n"
+   ],
+   [
+    0,
+    "                if not tr.ever_translated and _cleared_suppress_box(tr.first_box_norm, det.box_norm):\n                    tr.ever_translated = True\n                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)\n                if tr.anchored_suppress_box is not None and (\n                    _cleared_suppress_box(tr.anchored_suppress_box, det.box_norm) or tr.pending_crossings\n                ):\n                    cleared_box = tr.anchored_suppress_box\n                    tr.anchored_suppress_box = None\n                    tr.ever_translated = True\n                    self._clear_translated_anchors(tr.object_type, cleared_box)\n                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)\n"
+   ],
+   [
+    4,
+    "                    fg_level = _foreground_level(box_foreground_fn, det.box_norm, exempt=exempt)\n                    has_fg = fg_level is not ForegroundLevel.NONE\n                    has_motion = exempt or box_motion_fn is None or box_motion_fn(det.box_norm)\n                    # A small object first spotted moving in a YOLOX crop, or a high-confidence\n                    # person deferred on frame 1 because foreground was only partial, can pause\n                    # motionless before frame 2 confirms it; CLIP-only spots must still show motion.\n                    pause_allowed = (\n                        has_fg\n                        and not det.clip_verified\n                        and (\n                            (was_from_crop and det.from_crop)\n                            or (\n                                prev_high_conf_fg_person\n                                and tr.anchored_suppress_box is None\n                                and det.confidence >= self.instant_confirm_conf\n                            )\n                        )\n"
+   ],
+   [
+    6,
+    "                    if not has_motion and not pause_allowed:\n"
+   ],
+   [
+    5,
+    "                    if tr.anchored_suppress_box is not None:\n                        # Candidate spawned over a persistent background fixture or unmoved hotspot:\n                        # stay unconfirmed until it translates clear of that anchored footprint.\n"
+   ],
+   [
+    13,
+    "                        clear_move = not resize_only and (iou_anchor < 0.65 or shift_anchor >= self.wake_shift)\n                        if not has_fg and not clear_move:\n                            # Interior still matches the static background and the box has not\n                            # translated (e.g. spiderweb, foliage, or codec glitch over a fixed patch).\n                            tr.hits = 0\n                            anchor_locked = True\n                        else:\n                            if fg_measured and fg_level is ForegroundLevel.STRONG:\n                                foreground_verified.add(best_tid)\n                            if not has_fg:\n                                # Clear translation proves at least two distinct positions (anchor -> now).\n                                tr.hits = max(tr.hits, 2)\n                            required_hits = self.confirm_hits\n                            if det.object_type == \"person\" and not moved and not tr.pending_crossings:\n                                # Two brief classifications of a fixed patch can coincide with IR noise.\n                                required_hits = max(3, required_hits)\n                            if (\n                                exempt\n                                or tr.hits >= required_hits\n                                or det.confidence >= self.instant_confirm_conf\n                            ):\n                                tr.confirmed = True\n"
+   ],
+   [
+    1,
+    "                stationary_moved = (\n                    self._person_translated_beyond_sway(tr.anchor_box_norm, det.box_norm)\n                    if (tr.confirmed and not tr.ever_translated and tr.object_type == \"person\")\n                    else moved\n                )\n                if stationary_moved and not anchor_locked:\n"
+   ],
+   [
+    1,
+    "                fg_level = _foreground_level(box_foreground_fn, det.box_norm, exempt=exempt)\n                has_fg = fg_level is not ForegroundLevel.NONE\n                instant_fg = (\n                    fg_level is ForegroundLevel.STRONG\n                    if det.object_type == \"person\"\n                    else has_fg\n                )\n                suppress_box = None if exempt else self._suppress_box_for(det.object_type, det.box_norm, wall_ms)\n"
+   ],
+   [
+    2,
+    "                    suppress_box is None\n                    and (\n                        (instant_fg and det.confidence >= self.instant_confirm_conf)\n                        or (has_fg and self.confirm_hits <= 1)\n                    )\n"
+   ],
+   [
+    0,
+    "                    anchored_suppress_box=suppress_box,\n"
+   ],
+   [
+    0,
+    "                if fg_measured and fg_level is ForegroundLevel.STRONG and suppress_box is None:\n                    foreground_verified.add(tid)\n"
+   ],
+   [
+    0,
+    "            self._record_stationary_anchor(self._tracks[tid], wall_ms)\n"
+   ],
+   [
+    1,
+    "            best_updated.update(\n                self._attach_faces(\n                    faces,\n                    matched_tids,\n                    wall_ms=wall_ms,\n                    stream_ms=stream_ms,\n                    foreground_verified=foreground_verified,\n                    ignored_persons=ignored_persons,\n                )\n            )\n            # A verified face inside a suppressed person candidate is affirmative human evidence.\n            for tid in matched_tids:\n                tr = self._tracks.get(tid)\n                if tr is not None and tr.anchored_suppress_box is not None and tr.face is not None:\n                    cleared_box = tr.anchored_suppress_box\n                    tr.anchored_suppress_box = None\n                    tr.ever_translated = True\n                    tr.confirmed = True\n                    self._clear_translated_anchors(tr.object_type, cleared_box)\n                    self._clear_translated_anchors(tr.object_type, tr.first_box_norm)\n"
+   ]
+  ],
+  "inputs": {
+   "3dc3ef6afe7f4612cf1b116fc94c530abd282f65f6a3df47c3cd5ffd0f8e6bb6": [
+    "061cf4dfb71c98907aead5cd86c1dd29fdddfc4b6eef7fa155fc1d8aa6209c50",
+    [
+     13,
+     37,
+     97,
+     143,
+     296,
+     336,
+     338,
+     389,
+     392,
+     415,
+     417,
+     419,
+     424,
+     426,
+     445,
+     447,
+     449,
+     455,
+     457,
+     466,
+     476,
+     492,
+     493,
+     521,
+     545,
+     559,
+     645,
+     674,
+     683,
+     808,
+     1238,
+     1334,
+     1367,
+     1379,
+     1649,
+     1660,
+     1667,
+     1688,
+     1701,
+     1728,
+     2142,
+     2145,
+     2176,
+     2192,
+     2194,
+     2198,
+     2200,
+     2227,
+     2244,
+     2289,
+     2294,
+     2299,
+     2307,
+     2314,
+     2328,
+     2362,
+     2366,
+     2391,
+     2396,
+     2419,
+     2422
+    ]
+   ]
+  }
+ },
+ "aiport_flv": {
+  "edits": [
+   [
+    0,
+    "    # Metadata clocks can skew shared A/V timing before FFmpeg maps the output streams.\n    \"-allowed_media_types\", \"video+audio\",\n"
+   ]
+  ],
+  "inputs": {
+   "8fd1d73b44be409d0f3adae375b88c77dd9b4d6f2652706f13b1f3f44ebda97a": [
+    "c68d8c4fe2169b391523ea4f1b3e61d84e9f1b162184f56e4abe9eb7e614a8eb",
+    [
+     30
+    ]
+   ]
+  }
+ },
+ "config": {
+  "edits": [
+   [
+    0,
+    "# Target interval per camera. Queued frames can trigger native face scans closer together.\nFACE_SCAN_INTERVAL_S = 1.5\n"
+   ],
+   [
+    0,
+    "\n\ndef _parse_camera_bool(raw: Any, *, field_name: str) -> bool | None:\n    if raw is None or isinstance(raw, bool):\n        return raw\n    raise ValueError(f\"{field_name} must be a boolean (got {raw!r})\")\n"
+   ],
+   [
+    0,
+    "    face_scan_interval_until_face: float | None = None\n    face_confirms_person: bool | None = None\n"
+   ],
+   [
+    0,
+    "    stationary_apply_to_protect: bool = False  # Require a same-event stationary plate match\n"
+   ],
+   [
+    0,
+    "            entry.face_scan_interval_until_face = _parse_camera_float(\n                entry.face_scan_interval_until_face,\n                field_name=f\"cameras.{key}.face_scan_interval_until_face\",\n                lo=0.0,\n                hi=FACE_SCAN_INTERVAL_S,\n            )\n            entry.face_confirms_person = _parse_camera_bool(\n                entry.face_confirms_person,\n                field_name=f\"cameras.{key}.face_confirms_person\",\n            )\n"
+   ],
+   [
+    1,
+    "        for key in (\"enabled\", \"native_protect\", \"auto_download\", \"stationary_apply_to_protect\"):\n"
+   ],
+   [
+    0,
+    "                face_scan_interval_until_face=entry.get(\"face_scan_interval_until_face\"),\n                face_confirms_person=entry.get(\"face_confirms_person\"),\n"
+   ],
+   [
+    0,
+    "        (\"LPR_STATIONARY_APPLY_TO_PROTECT\", cfg.lpr, \"stationary_apply_to_protect\", _as_bool),\n"
+   ]
+  ],
+  "inputs": {
+   "6e56489ef7e8ee336424c68df50d7af49a64ca85d4e82a2e676f4769318b6647": [
+    "81230baffbe684334df20f2f95c468a14d4bd1b8260ea53c7c0333c09f61043f",
+    [
+     228,
+     262,
+     325,
+     506,
+     801,
+     871,
+     1460,
+     1815
+    ]
+   ]
+  }
+ },
+ "face": {
+  "edits": [
+   [
+    1,
+    "from collections.abc import Callable, Iterable, Sequence\n"
+   ],
+   [
+    0,
+    "_VEHICLE_NAME_KEYS = (\"matchedName\", \"licensePlateName\", \"plateName\")\n"
+   ],
+   [
+    0,
+    "_VEHICLE_META_SOURCES = (\"vehicleMeta\", \"thumbnailMeta\", \"roiMeta\")\n_MAX_META_ENTRIES = 256\n_MAX_ROIS_PER_ENTRY = 64\n\n# None defers to native classification. A boolean decides whether to omit a matched vehicle.\ntype _VehicleNameFilter = Callable[[str, str, str, dict[str, Any]], bool | None]\n\n\ndef _meta_rois(item: dict[str, Any]) -> list[Any]:\n    rois = item.get(\"roi\")\n    return rois if isinstance(rois, list) else [rois]\n\n\ndef _vehicle_names(roi: dict[str, Any]) -> Iterable[str]:\n    for obj in (roi, roi.get(\"attributes\")):\n        if isinstance(obj, dict):\n            for key in _VEHICLE_NAME_KEYS:\n                if isinstance(raw := obj.get(key), str):\n                    yield raw\n\n\ndef _vehicle_roi_kind(source: str, roi: dict[str, Any]) -> str | None:\n    \"\"\"Return the agreed type, or None for ambiguous vehicle evidence.\"\"\"\n    if source not in _VEHICLE_META_SOURCES:\n        return None\n    attrs = roi.get(\"attributes\")\n    nested = attrs.get(\"objectType\") if isinstance(attrs, dict) else None\n    kinds = [kind for kind in (roi.get(\"objectType\"), nested) if kind is not None]\n    if not kinds:\n        name = roi.get(\"name\")\n        if name is None:\n            return \"vehicle\" if source == \"vehicleMeta\" else None\n        kinds = [name]\n    if any(not isinstance(kind, str) or not kind.strip() for kind in kinds):\n        return None\n    normalized = {kind.strip().lower() for kind in kinds}\n    if len(normalized) != 1:\n        return None\n    (kind,) = normalized\n    if source == \"vehicleMeta\" and kind != \"vehicle\":\n        return None\n    return kind\n"
+   ],
+   [
+    0,
+    "    skip_vehicle_name: _VehicleNameFilter | None = None,\n"
+   ],
+   [
+    1,
+    "        for item in meta[:_MAX_META_ENTRIES]:\n"
+   ],
+   [
+    2,
+    "            for roi in _meta_rois(item)[:_MAX_ROIS_PER_ENTRY]:\n"
+   ],
+   [
+    0,
+    "                                if (\n                                    skip_vehicle_name is not None\n                                    and nk in _VEHICLE_NAME_KEYS\n                                    and (is_vehicle or _vehicle_roi_kind(key, roi) == \"vehicle\")\n                                ):\n                                    omit = skip_vehicle_name(key, nk, val, roi)\n                                    if omit:\n                                        continue\n                                    if omit is False:\n                                        is_vehicle = True\n"
+   ]
+  ],
+  "inputs": {
+   "7cbc113f2af38c7e4d55456484e955bbd7300f2a48ab92ff59ddad60a75bbf64": [
+    "e4d7befc3a6af9e316d345f549c341df2d5d282cba61895f6c7efea23e0e7010",
+    [
+     31,
+     1810,
+     1811,
+     1822,
+     1834,
+     1837,
+     1852
+    ]
+   ]
+  }
+ },
+ "lpr": {
+  "edits": [
+   [
+    1,
+    "from typing import TYPE_CHECKING, Any, Literal\n"
+   ],
+   [
+    0,
+    "MAX_PLATE_OWNERSHIP_CHECKS = 8192\n"
+   ],
+   [
+    0,
+    "    # Ownership evidence stays with the read, independent of the crop selected for upload.\n    _other_trackers: frozenset[int | None] = field(default_factory=frozenset, repr=False, compare=False, kw_only=True)\n    _contributors: tuple[PlateObservation, ...] = field(default=(), repr=False, compare=False, kw_only=True)\n    _stationary_anchor: tuple[float, float, float, float] | None = field(\n        default=None, repr=False, compare=False, kw_only=True,\n    )\n\n    def with_contributors(self, reads: Iterable[PlateDetection]) -> PlateDetection:\n        contributors = tuple(PlateObservation.from_read(read, self.text) for read in reads)\n        return replace(self, observed_boxes=tuple(o.box_norm for o in contributors), _contributors=contributors)\n"
+   ],
+   [
+    2,
+    "    supporting = [read for read, _ in group if matches(read) >= max(1, length - 1)]\n    return replace(best, text=text, confidence=confidence, candidates=top).with_contributors(supporting or [best])\n"
+   ],
+   [
+    0,
+    "@dataclass(frozen=True, slots=True)\nclass PlateObservation:\n    \"\"\"A plate's location and possible owners, without its crop or OCR tensors.\"\"\"\n\n    timestamp_ms: int | None\n    box_norm: tuple[float, float, float, float]\n    text: str\n    trackers: frozenset[int | None]\n\n    @classmethod\n    def from_read(cls, read: PlateDetection, voted_text: str | None = None) -> PlateObservation:\n        owners = read._other_trackers | {read.vehicle_tracker_id}\n        return cls(read.timestamp_ms, read.box_norm, voted_text or read.text, owners)\n\n    def ownership(self, plate: PlateDetection) -> Literal[\"support\", \"veto_only\", \"conflict\", \"unrelated\"]:\n        \"\"\"Assess the raw read before discarding other locations or weaker spellings.\"\"\"\n        anchor = plate._stationary_anchor or plate.box_norm\n        same_tracker = plate.vehicle_tracker_id in self.trackers\n        if not _is_stationary_plate_box(anchor, self.box_norm):\n            # Even a losing read can show the named plate moving on this track.\n            return \"conflict\" if same_tracker and self.text == plate.text else \"unrelated\"\n        if not same_tracker:\n            return \"conflict\" if same_plate_text(self.text, plate.text) else \"unrelated\"\n        if len(self.trackers) != 1:\n            return \"conflict\"\n        # A losing read near the anchor can reveal another owner, but only the\n        # target text (including its vote contributors) locates this plate.\n        return \"support\" if self.text == plate.text else \"veto_only\"\n\n\n"
+   ],
+   [
+    0,
+    "    _observations: list[PlateObservation] = field(default_factory=list, init=False, repr=False, compare=False)\n    unreliable_timestamps: set[int] = field(default_factory=set, init=False, repr=False, compare=False)\n\n    def ownership_observations(self) -> list[PlateObservation] | None:\n        \"\"\"Keep both pre-vote detections and the timed contributors under their voted text.\"\"\"\n        if max(self.detections, len(self.suppressed_plates)) > MAX_PLATE_OWNERSHIP_CHECKS:\n            return None\n        # Only timed origins establish where each tracker actually saw the plate.\n        # A result's union of tracker IDs need not all belong to its chosen crop.\n        observations = dict.fromkeys(self._observations)\n        for plate in self.suppressed_plates:\n            if plate._contributors:\n                observations.update(dict.fromkeys(plate._contributors))\n            else:\n                owners = frozenset({plate.vehicle_tracker_id})\n                observations[PlateObservation(plate.timestamp_ms, plate.box_norm, plate.text, owners)] = None\n        if self.unreliable_timestamps:\n            # Keep the requested timestamps on local detections and uploads.\n            return [\n                replace(obs, timestamp_ms=None) if obs.timestamp_ms in self.unreliable_timestamps else obs\n                for obs in observations\n            ]\n        return list(observations)\n"
+   ],
+   [
+    0,
+    "def vehicle_boxes_show_motion(\n    a: tuple[float, float, float, float], b: tuple[float, float, float, float]\n) -> bool:\n    # IoU < 4/5 iff 9 * intersection < 4 * (area A + area B). Bound roundoff\n    # in each area by the normalized edge precision times its width plus height.\n    # A fixed tolerance on the ratio loses precision as a box gets narrower.\n    iw = min(a[2], b[2]) - max(a[0], b[0])\n    ih = min(a[3], b[3]) - max(a[1], b[1])\n    if iw <= 0 or ih <= 0:\n        return True\n    aw, ah = a[2] - a[0], a[3] - a[1]\n    bw, bh = b[2] - b[0], b[3] - b[1]\n    area_error = math.ulp(1.0) * (9 * (iw + ih) + 4 * (aw + ah + bw + bh))\n    if 9 * iw * ih + area_error < 4 * (aw * ah + bw * bh):\n        return True\n    # Subtract corresponding edges first so reversing the boxes only changes the signs.\n    dx = ((a[0] - b[0]) + (a[2] - b[2])) / 2\n    dy = ((a[1] - b[1]) + (a[3] - b[3])) / 2\n    shift = math.hypot(dx, dy)\n    # Normalized coordinates carry rounding error up to the scale of the full frame.\n    threshold = 0.035\n    return shift >= threshold or math.isclose(shift, threshold, rel_tol=0, abs_tol=math.ulp(1.0))\n\n\n"
+   ],
+   [
+    3,
+    "            if later_tid == tid and vehicle_boxes_show_motion(cur_box, later_box):\n"
+   ],
+   [
+    2,
+    "                key = self._find_sighting_locked(cam_key, plate, ts)\n                if key is not None:\n                    # Snapshot the matched anchor under the lock, before any sighting updates.\n                    suppressed.append(replace(plate, _stationary_anchor=self._sightings[key].box_norm))\n"
+   ],
+   [
+    2,
+    "            winner = merged.with_contributors(read for _, reads in group for read in reads.values())\n"
+   ],
+   [
+    1,
+    "        # Preserve origins of every member of the merged vote.\n        trackers = set()\n        for _, reads in group:\n            for read in reads.values():\n                trackers.add(read.vehicle_tracker_id)\n                trackers.update(read._other_trackers)\n        trackers.discard(winner.vehicle_tracker_id)\n        yield replace(winner, vote_crops=vote_crops, _other_trackers=frozenset(trackers))\n"
+   ],
+   [
+    1,
+    "        found: list[tuple[tuple[float, float, float, float], float, int | None, set[int | None]]] = []\n"
+   ],
+   [
+    2,
+    "                    _, previous_score, previous_tid, trackers = found[dup]\n                    trackers.add(tid)\n                    if score > previous_score:\n                        found[dup] = (norm, score, previous_tid if previous_tid is not None else tid, trackers)\n"
+   ],
+   [
+    1,
+    "                found.append((norm, score, tid, {tid}))\n"
+   ],
+   [
+    1,
+    "        for norm, _score, _tid, _trackers in found:\n"
+   ],
+   [
+    1,
+    "        for (norm, score, tid, trackers), crop, read in zip(found, crops, reads, strict=True):\n"
+   ],
+   [
+    0,
+    "                    _other_trackers=frozenset(trackers - {tid}),\n"
+   ],
+   [
+    0,
+    "            # A different plate can win this tracker's vote and discard a shared detection.\n            if result.detections <= MAX_PLATE_OWNERSHIP_CHECKS:\n                result._observations.extend(map(PlateObservation.from_read, dets))\n"
+   ]
+  ],
+  "inputs": {
+   "1ddd1cf5893c90a0f88b31146a4614735f3d5aa2818a209ea01071d1836af393": [
+    "417d2d6ba20ea1026d1d78fdfc4219341d489144a33baea4ab71af24c92e17d6",
+    [
+     37,
+     59,
+     295,
+     594,
+     624,
+     633,
+     800,
+     808,
+     920,
+     1027,
+     1033,
+     1276,
+     1299,
+     1302,
+     1310,
+     [
+      1327,
+      "        for i, ((norm, score, tid, trackers), crop, read) in enumerate(zip(found, crops, reads, strict=True)):\n"
+     ],
+     1355,
+     1427
+    ]
+   ],
+   "49f765b47cc08a1eb03cd6e40fae955b78d24bb33e044eac8782622fdfbb799b": [
+    "32c508ec3f460d08004ca699a84889b4b1880b70ad79d1bbfee817342a013647",
+    [
+     37,
+     59,
+     295,
+     594,
+     624,
+     633,
+     800,
+     808,
+     920,
+     1027,
+     1033,
+     1276,
+     1299,
+     1302,
+     1310,
+     [
+      1327,
+      "        for i, ((norm, score, tid, trackers), crop, read) in enumerate(zip(found, crops, reads, strict=True)):\n"
+     ],
+     1351,
+     1423
+    ]
+   ],
+   "4c8af934bfd47a781ffcb725ae454f60fbb7f9898c8566f8c8bab060c063a38f": [
+    "e4a54d85d2e8a7337f7bc5cd70e385cbcf266c2c11b423d75efe364c46f8d2e8",
+    [
+     37,
+     59,
+     295,
+     594,
+     624,
+     633,
+     800,
+     808,
+     920,
+     1027,
+     1033,
+     1276,
+     1299,
+     1302,
+     1310,
+     [
+      1327,
+      "        for i, ((norm, score, tid, trackers), crop, read) in enumerate(zip(found, crops, reads, strict=True)):\n"
+     ],
+     1355,
+     1427
+    ]
+   ],
+   "917a6bbd43f6e49815d7f69967a88c3048f479e6c7c80e0683e74d058359215b": [
+    "4d97a553e5cac5a8d728911b5371475aa8954d2ffc3bea6b26a20bb3cda7e1f9",
+    [
+     37,
+     59,
+     295,
+     594,
+     624,
+     633,
+     800,
+     808,
+     920,
+     1027,
+     1033,
+     1276,
+     1299,
+     1302,
+     1310,
+     [
+      1327,
+      "        for i, ((norm, score, tid, trackers), crop, read) in enumerate(zip(found, crops, reads, strict=True)):\n"
+     ],
+     1351,
+     1423
+    ]
+   ],
+   "bf617368aef0418da6c2594620f9b425c4643d6ab8348196905d74de5ee546bd": [
+    "c0bcf2fb13e770429d0ded14242529304ae79973b393f2d8f331cf6e0adf4b8b",
+    [
+     37,
+     59,
+     295,
+     594,
+     624,
+     633,
+     800,
+     808,
+     920,
+     1027,
+     1033,
+     1276,
+     1299,
+     1302,
+     1310,
+     [
+      1327,
+      "        for i, ((norm, score, tid, trackers), crop, read) in enumerate(zip(found, crops, reads, strict=True)):\n"
+     ],
+     1355,
+     1427
+    ]
+   ],
+   "d0c5fd725c755642591a49b3d6ac0341278428cda502ec27d7a669f434d6a8df": [
+    "d7ed84cfca735605aeb028d04b9d3491964944ef3cce68d5f95d2efb19550238",
+    [
+     37,
+     59,
+     295,
+     594,
+     624,
+     633,
+     800,
+     808,
+     920,
+     1027,
+     1033,
+     1276,
+     1299,
+     1302,
+     1310,
+     [
+      1327,
+      "        for i, ((norm, score, tid, trackers), crop, read) in enumerate(zip(found, crops, reads, strict=True)):\n"
+     ],
+     1351,
+     1423
+    ]
+   ],
+   "b98d6f8252bafb660fbaf9535f114343ec3e29920353aae6bcd20f4ea3a11b99": [
+    "2f5f12ab7dc8a12023c71633198a86f5c810ecf3f06c8575a6717e11c642b1d8",
+    [
+     37,
+     59,
+     295,
+     594,
+     624,
+     633,
+     800,
+     808,
+     920,
+     1027,
+     1033,
+     1276,
+     1299,
+     1302,
+     1310,
+     [
+      1327,
+      "        for i, ((norm, score, tid, trackers), crop, read) in enumerate(zip(found, crops, reads, strict=True)):\n"
+     ],
+     1355,
+     1427
+    ]
+   ],
+   "c47625323ae5150d51db322f121e5456e8a14c8a315fb6e81c00d839f049ec2a": [
+    "da4d36f243496029d022e7548326b8dff224f4d8645be373e71aaaec33dee578",
+    [
+     37,
+     59,
+     295,
+     594,
+     624,
+     633,
+     800,
+     808,
+     920,
+     1027,
+     1033,
+     1276,
+     1299,
+     1302,
+     1310,
+     [
+      1327,
+      "        for i, ((norm, score, tid, trackers), crop, read) in enumerate(zip(found, crops, reads, strict=True)):\n"
+     ],
+     1351,
+     1423
+    ]
+   ],
+   "4260cdc5ef2c74ccbc17d6d015d06ef7e6c56eaa312d030d174318e424d31620": [
+    "7eb8b600d9032c4e6be207481f9adb860ecf7d09b211eb796e7f653129859f47",
+    [
+     37,
+     59,
+     291,
+     581,
+     611,
+     620,
+     787,
+     795,
+     907,
+     1014,
+     1020,
+     1257,
+     1273,
+     1276,
+     1283,
+     1297,
+     1317,
+     1386
+    ]
+   ]
+  }
+ },
+ "lpr_reader": {
+  "edits": [
+   [
+    0,
+    "from collections.abc import Callable\n"
+   ],
+   [
+    1,
+    "from dataclasses import dataclass, field, replace\n"
+   ],
+   [
+    0,
+    "\n\n@dataclass(frozen=True, slots=True)\nclass PlateReadResult:\n    \"\"\"The accepted read and the independent evidence from all legible crops.\"\"\"\n\n    plate: PlateDetection | None\n    legible: frozenset[str] = field(default_factory=frozenset, repr=False)\n"
+   ],
+   [
+    0,
+    "        return (await self.read_with_evidence(local)).plate\n\n    async def read_with_evidence(\n        self, local: PlateDetection, *, on_legible: Callable[[str], None] | None = None,\n    ) -> PlateReadResult:\n        \"\"\"Report normalized crop texts as they arrive, even if the final vote is cancelled.\"\"\"\n"
+   ],
+   [
+    1,
+    "            return PlateReadResult(local)\n"
+   ],
+   [
+    1,
+    "                *(self._read_crop(session, crop, on_legible) for crop in crops[: self.config.openai_max_crops])\n"
+   ],
+   [
+    1,
+    "        legible = frozenset(text for text, _ in results if text)\n"
+   ],
+   [
+    1,
+    "            (text,) = legible\n"
+   ],
+   [
+    1,
+    "        return PlateReadResult(plate, legible)\n"
+   ],
+   [
+    1,
+    "        self, session: aiohttp.ClientSession, crop: bytes, on_legible: Callable[[str], None] | None,\n"
+   ],
+   [
+    3,
+    "                        if error is not None:\n                            break\n                        if text and on_legible is not None:\n                            on_legible(text)\n                        return text, None\n"
+   ]
+  ],
+  "inputs": {
+   "c09ff0b1dc25119f29b9cab7b0ca0c89b03e211bb03d28f9a11c101355ffd867": [
+    "7e82c41d0b2599219bf3b8576c1dc07d2c220be2a89e5dc787a3fb739ba2a747",
+    [
+     9,
+     10,
+     50,
+     92,
+     94,
+     100,
+     103,
+     114,
+     130,
+     133,
+     170
+    ]
+   ]
+  }
+ },
+ "native_face": {
+  "edits": [
+   [
+    0,
+    "\n\nReportedFace = tuple[str | None, np.ndarray]\n\n\ndef is_new_face(face: DetectedFace, seen: Sequence[ReportedFace]) -> bool:\n    \"\"\"Prefer gallery identities for Activity when both observations have a match.\"\"\"\n    return face.embedding is not None and all(\n        face.match.name != name\n        if face.match is not None and name is not None\n        else _cos(face.embedding, embedding) < FACE_DEDUP_SIMILARITY\n        for name, embedding in seen\n    )\n"
+   ]
+  ],
+  "inputs": {
+   "397aed779d61f6519dc57211f471296893b66fe9edc066c99817590210c02ba4": [
+    "c0938f3539a485c93378dd59d4635df8f1f1138519bd0ada175d931ef65583cf",
+    [
+     126
+    ]
+   ]
+  }
+ },
+ "onvif_substream": {
+  "edits": [
+   [
+    0,
+    "from yarl import URL\n"
+   ],
+   [
+    0,
+    "    if not path.startswith(\"/\"):\n        return None\n"
+   ],
+   [
+    0,
+    "    # Preserve escapes such as %2F in the query so Digest signs the exact request target.\n    endpoint = URL(url, encoded=url.isascii() and url.isprintable() and \" \" not in url)\n"
+   ],
+   [
+    1,
+    "        endpoint, data=payload, headers=headers, timeout=req_timeout, allow_redirects=False\n"
+   ],
+   [
+    2,
+    ""
+   ],
+   [
+    1,
+    "        uri=endpoint.raw_path_qs,\n"
+   ],
+   [
+    1,
+    "            endpoint,\n            data=payload,\n            headers=retry_headers,\n            timeout=req_timeout,\n            allow_redirects=False,\n"
+   ],
+   [
+    0,
+    "    if not host.isascii():\n        # Normalize only the camera host so Media query escapes survive URL construction.\n        host = URL.build(host=host).raw_host\n        if not host:\n            return None\n"
+   ]
+  ],
+  "inputs": {
+   "bea54310d809165d3bc692a1be7218d885d998bcca1e903e8c399569f39a742d": [
+    "f5f3a6c24856eeff3a71940f22d1e289a0dd17b2f929298d1b1d60f4402d8de9",
+    [
+     21,
+     376,
+     471,
+     473,
+     482,
+     487,
+     495,
+     824
+    ]
+   ]
+  }
+ },
+ "perception": {
+  "edits": [
+   [
+    0,
+    "\nimport os\n\n# ONNX Runtime reads this setting at import time.\nos.environ.setdefault(\"ORT_DISABLE_TELEMETRY\", \"1\")\n"
+   ]
+  ],
+  "inputs": {
+   "5a95b912ce5a31eb6f58391a7edd8a8bb2352e9a84d61680854186098a63f5ed": [
+    "afe6e45216f99e7027c6414d619e29ebe2faf645d5eeaa3a59669685c7ad416e",
+    [
+     1
+    ]
+   ]
+  }
+ },
+ "worker": {
+  "edits": [
+   [
+    1,
+    "from functools import cache, partial\n"
+   ],
+   [
+    1,
+    "from .face import (\n    _MAX_META_ENTRIES,\n    _MAX_ROIS_PER_ENTRY,\n    _VEHICLE_META_SOURCES,\n    FaceEventResult,\n    FaceRecognizer,\n    Identity,\n    _meta_rois,\n    _vehicle_names,\n    _vehicle_roi_kind,\n    _VehicleNameFilter,\n    extract_native_identities,\n)\n"
+   ],
+   [
+    0,
+    "    MAX_PLATE_OWNERSHIP_CHECKS,\n"
+   ],
+   [
+    0,
+    "    PlateObservation,\n"
+   ],
+   [
+    0,
+    "    vehicle_boxes_show_motion,\n"
+   ],
+   [
+    0,
+    "def _meta_integer(raw: Any) -> int | None:\n    if isinstance(raw, str) and re.fullmatch(r\"[0-9]{1,20}\", raw):\n        return int(raw)\n    return _as_tracker_id(raw)\n\n\n"
+   ],
+   [
+    1,
+    "    for item in meta[:_MAX_META_ENTRIES]:\n"
+   ],
+   [
+    2,
+    "        roi_list = _meta_rois(item)\n"
+   ],
+   [
+    1,
+    "                malformed[\"timestamp\"] += min(len(roi_list), _MAX_ROIS_PER_ENTRY)\n"
+   ],
+   [
+    1,
+    "        for roi in roi_list[:_MAX_ROIS_PER_ENTRY]:\n"
+   ],
+   [
+    4,
+    "            tracker = _meta_integer(roi.get(\"trackerId\", roi.get(\"trackerID\")))\n"
+   ],
+   [
+    1,
+    "# Enough for every pair of 128 distinct positions, shared across the whole event.\n_MAX_VEHICLE_MOTION_PAIRS = 8192\ntype _Box = tuple[float, float, float, float]\n\n\ndef _roi_tracker_ids(roi: dict[str, Any]) -> set[int | None]:\n    return {_meta_integer(roi[key]) for key in (\"trackerId\", \"trackerID\") if key in roi}\n\n\ndef _contains_plate(bounds: _Box, plate_box: _Box) -> bool:\n    left, top, right, bottom = bounds\n    x1, y1, x2, y2 = plate_box\n    return left <= x1 < x2 <= right and top <= y1 < y2 <= bottom\n\n\n@dataclass\nclass _VehicleEvidence:\n    observations: list[PlateObservation]\n    positions: dict[int, set[_Box]]\n    name_times: dict[tuple[str, int], set[int | None]]\n    by_time: dict[int | None, set[tuple[int, _Box]]] = field(default_factory=dict)\n    ownership_checks: int = MAX_PLATE_OWNERSHIP_CHECKS\n    motion_pairs: int = _MAX_VEHICLE_MOTION_PAIRS\n\n    def unique_owner(self, plate: PlateDetection) -> bool:\n        tracker = plate.vehicle_tracker_id\n        if tracker is None or len(self.observations) > self.ownership_checks:\n            return False\n        self.ownership_checks -= len(self.observations)\n        readings: dict[int, set[_Box]] = {}\n        support_times: set[int] = set()\n        positions: set[_Box] = set()\n        for observation in self.observations:\n            ownership = observation.ownership(plate)\n            if ownership == \"unrelated\":\n                continue\n            if ownership == \"conflict\" or observation.timestamp_ms is None:\n                return False\n            readings.setdefault(observation.timestamp_ms, set()).add(observation.box_norm)\n            if ownership == \"support\":\n                support_times.add(observation.timestamp_ms)\n                positions.add(observation.box_norm)\n\n        name_times = self.name_times[plate.text, tracker]\n        if not positions or not name_times:\n            return False\n        # Check every relevant read. At a name time without a supporting read,\n        # every known position of the target plate is still possible.\n        return all(self._owns_at(tracker, ts, boxes) for ts, boxes in readings.items()) and all(\n            self._owns_at(tracker, ts, positions) for ts in name_times if ts not in support_times\n        )\n\n    def _owns_at(self, tracker: int, ts: int | None, plate_boxes: set[_Box]) -> bool:\n        \"\"\"Require an owner at this time. Any possibly coincident box can disprove ownership.\"\"\"\n        owner_found = False\n        times = self.by_time if ts is None else (ts, None)\n        for time_ms in times:\n            group = self.by_time.get(time_ms, ())\n            cost = len(group) * len(plate_boxes)\n            if cost > self.ownership_checks:\n                return False\n            self.ownership_checks -= cost\n            for tid, box in group:\n                if tid != tracker:\n                    if any(_contains_plate(box, p) for p in plate_boxes):\n                        return False\n                elif not all(_contains_plate(box, p) for p in plate_boxes):\n                    return False\n                elif time_ms == ts:\n                    owner_found = True\n        return owner_found\n\n    def stationary(self, tracker: int) -> bool:\n        boxes = self.positions.get(tracker)\n        if not boxes:\n            return False\n        cost = math.comb(len(boxes), 2)\n        if cost > self.motion_pairs:\n            return False\n        self.motion_pairs -= cost\n        return not any(vehicle_boxes_show_motion(a, b) for a, b in itertools.combinations(boxes, 2))\n\n\ndef _vehicle_evidence(\n    body: dict[str, Any], candidates: set[tuple[str, int]], result: PlateEventResult,\n) -> _VehicleEvidence | None:\n    \"\"\"Index the whole event before deciding whether to omit even the first occurrence of a name.\"\"\"\n    observations = result.ownership_observations()\n    if observations is None:\n        return None\n    evidence = _VehicleEvidence(observations, {tid: set() for _, tid in candidates}, {k: set() for k in candidates})\n    for source in _VEHICLE_META_SOURCES:\n        if source not in body:\n            continue\n        meta = body[source]\n        if not isinstance(meta, list) or len(meta) > _MAX_META_ENTRIES:\n            return None\n        for entry in meta:\n            if not isinstance(entry, dict):\n                return None\n            ts = _meta_integer(entry.get(\"ts\"))\n            rois = _meta_rois(entry)\n            if len(rois) > _MAX_ROIS_PER_ENTRY:\n                return None\n            for roi in rois:\n                if not isinstance(roi, dict):\n                    return None\n                kind = _vehicle_roi_kind(source, roi)\n                if kind in _SNAPSHOT_TYPES and kind != \"vehicle\":\n                    continue\n                ids = _roi_tracker_ids(roi)\n                if not ids or ids == {None}:\n                    return None\n                raw = roi.get(\"coord\")\n                coord = _clip_meta_coord(raw)\n                box = _pad_xywh_1000(coord, margin=0) if coord is not None else None\n                for tid in ids:\n                    if tid is None:\n                        continue\n                    if box is not None:\n                        evidence.by_time.setdefault(ts, set()).add((tid, box))\n                    if len(ids) > 1 or box is None or coord != raw or kind != \"vehicle\":\n                        evidence.positions.pop(tid, None)\n                    elif tid in evidence.positions:\n                        evidence.positions[tid].add(box)\n                        for name in _vehicle_names(roi):\n                            if (times := evidence.name_times.get((name, tid))) is not None:\n                                times.add(ts)\n    return evidence\n\n\ndef _protect_vehicle_name_filter(\n    body: dict[str, Any],\n    result: PlateEventResult | None,\n    *,\n    enabled: bool,\n    dropped_plates: Sequence[PlateDetection],\n    local_plate_aliases: Sequence[PlateDetection],\n    reader_texts: Iterable[str] = (),\n) -> _VehicleNameFilter | None:\n    \"\"\"Check each raw name against this job's plate detections before display-name mapping.\"\"\"\n    suppressed = result.suppressed_plates if result else []\n    debug = LOG.isEnabledFor(logging.DEBUG)\n    if not debug and not (enabled and suppressed):\n        return None\n    suppressed_texts = {p.text for p in suppressed} if debug else set()\n    candidates: dict[str, dict[int, list[PlateDetection]]] = {}\n    if enabled and result is not None and suppressed:\n        # Keep evidence from both sides of the optional second read.\n        reads = [*result.plates, *dropped_plates, *local_plate_aliases]\n        conflicting_texts = {p.text for p in reads}\n        conflicting_texts.update(reader_texts)\n        kept_trackers = {p.vehicle_tracker_id for p in reads}\n        for read in reads:\n            kept_trackers.update(read._other_trackers)\n        for plate in suppressed:\n            tid = plate.vehicle_tracker_id\n            if tid is None or plate.text in conflicting_texts or tid in kept_trackers:\n                continue\n            if not plate._contributors and (plate._other_trackers or len(plate.observed_boxes) > 1):\n                # A summary alone cannot place multiple positions or origins in time.\n                continue\n            candidates.setdefault(plate.text, {}).setdefault(tid, []).append(plate)\n\n    logged = 0\n\n    @cache\n    def evidence() -> _VehicleEvidence | None:\n        targets = {(text, tid) for text, by_tracker in candidates.items() for tid in by_tracker}\n        return _vehicle_evidence(body, targets, result) if result is not None else None\n\n    @cache\n    def can_omit(raw: str, tracker: int) -> bool:\n        event = evidence()\n        return (\n            event is not None\n            and all(event.unique_owner(p) for p in candidates[raw][tracker])\n            and event.stationary(tracker)\n        )\n\n    def skip(source: str, key: str, raw: str, roi: dict[str, Any]) -> bool | None:\n        nonlocal logged\n        if source not in _VEHICLE_META_SOURCES:\n            return None\n        by_tracker = candidates.get(raw, {})\n        log_roi = debug and logged < 16\n        if not log_roi and not by_tracker:\n            return None\n        tracker = None\n        if by_tracker and _vehicle_roi_kind(source, roi) == \"vehicle\":\n            ids = _roi_tracker_ids(roi)\n            if len(ids) == 1:\n                (tracker,) = ids\n        omit = None\n        if tracker is not None and tracker in by_tracker:\n            omit = can_omit(raw, tracker)\n        if log_roi:\n            raw_coord = roi.get(\"coord\")\n            coord = _clip_meta_coord(raw_coord)\n            if coord and (raw_coord[0] + raw_coord[2] > 1001 or raw_coord[1] + raw_coord[3] > 1001):\n                coord = None\n            if coord is None:\n                position = \"invalid\" if \"coord\" in roi else \"missing\"\n            else:\n                position = \", \".join(f\"{v:g}\" for v in coord)\n            LOG.debug(\n                \"Protect vehicle ROI source=%s key=%s coord=%s local_suppressed=%s action=%s\",\n                source, key, position, raw in suppressed_texts, \"skip\" if omit else \"keep\",\n            )\n            logged += 1\n        return omit\n\n    return skip\n\n\ndef _iter_vehicle_regions(\n    body: dict[str, Any],\n) -> Iterable[tuple[int, int, list[float], float]]:\n    \"\"\"Yield vehicle boxes before clip filtering or confidence deduplication.\"\"\"\n    for source in _VEHICLE_META_SOURCES:\n        for tracker, ts, coord, kind, conf in extract_meta_regions(body.get(source)):\n            if source == \"vehicleMeta\" or (kind or \"\").lower() == \"vehicle\":\n                yield tracker, ts, coord, conf\n"
+   ],
+   [
+    11,
+    "    for tracker, ts, coord, conf in _iter_vehicle_regions(body):\n        if not start_ms <= ts <= end_ms:\n            continue\n        key = (ts, tracker)\n        if key not in best or conf > best[key][1]:\n            best[key] = (_pad_xywh_1000(coord, margin=0), conf)\n"
+   ],
+   [
+    0,
+    "        unreliable_timestamps: set[int] = set()\n"
+   ],
+   [
+    0,
+    "                if isinstance(data, _EndOfClipFrame) or self._clip_frame_ts(mp4_bytes, clip_start, ts) != ts:\n                    unreliable_timestamps.add(ts)\n"
+   ],
+   [
+    0,
+    "            result.unreliable_timestamps = unreliable_timestamps\n"
+   ],
+   [
+    0,
+    "        filter_protect = self.config.lpr.stationary_apply_to_protect\n        reader_texts: set[str] = set()\n"
+   ],
+   [
+    0,
+    "                # Capture vetoes separately from acceptance. A batch timeout keeps the local\n                # uploads, but must not discard a legible reply from any completed crop.\n                on_legible = reader_texts.add if filter_protect and plate_result.suppressed_plates else None\n"
+   ],
+   [
+    1,
+    "                        results = await asyncio.gather(\n                            *(self.lpr_reader.read_with_evidence(plate, on_legible=on_legible) for plate in local_reads)\n                        )\n"
+   ],
+   [
+    8,
+    "                else:\n                    plate_result.plates = []\n                    for local, result in zip(local_reads, results, strict=True):\n                        if result.plate is None:\n                            dropped_plates.append(local)\n                            continue\n                        plate_result.plates.append(result.plate)\n                        if local.text != result.plate.text:\n"
+   ],
+   [
+    1,
+    "        native_identities = extract_native_identities(\n            body,\n            known_vehicles=self.config.vehicles,\n            skip_vehicle_name=_protect_vehicle_name_filter(\n                body,\n                plate_result,\n                enabled=filter_protect,\n                dropped_plates=dropped_plates,\n                local_plate_aliases=local_plate_aliases,\n                reader_texts=reader_texts,\n            ),\n        )\n"
+   ]
+  ],
+  "inputs": {
+   "6d4244ee4ec86dff9a7bac9a60bfb5d0239166ccc0c5abc2a8f9e354d5c6a97b": [
+    "5c4b2120b5d969a052cab07bba1963d8471d67e0160d206652231bf5ec8fbebc",
+    [
+     32,
+     83,
+     87,
+     91,
+     95,
+     1077,
+     1086,
+     1092,
+     1096,
+     1098,
+     1103,
+     1332,
+     1344,
+     2479,
+     2495,
+     2500,
+     4741,
+     4745,
+     4748,
+     4753,
+     4774
+    ]
+   ],
+   "1e03e881806d1509b5a9bef9a8f8dbcb2949d4662004bc3aa46d4c81013e4f26": [
+    "dcc1aa13d23f4feb70f9502167e38030677f44abf57fda6ae22e7c2f356f4631",
+    [
+     32,
+     83,
+     87,
+     91,
+     95,
+     1077,
+     1086,
+     1092,
+     1096,
+     1098,
+     1103,
+     1332,
+     1344,
+     2479,
+     2495,
+     2500,
+     4741,
+     4745,
+     4748,
+     4753,
+     4773
+    ]
+   ],
+   "7814683dcec1395acc9e347c51381226e98eafe5a7ef71711661a281aacad47b": [
+    "a1f70274038a2209465ced0913dfeac4c37f52210e789f6864fd77deff851499",
+    [
+     32,
+     83,
+     87,
+     91,
+     95,
+     998,
+     1007,
+     1013,
+     1017,
+     1019,
+     1024,
+     1253,
+     1265,
+     2400,
+     2416,
+     2421,
+     4638,
+     4642,
+     4645,
+     4650,
+     4671
+    ]
+   ],
+   "ab5974ac65c086c455bff722b02c2a2c76a3dfa2064fbe6136328688db5820f9": [
+    "95f8cbcd2208d2e3344c38065fa4f78edd0d5fd1d181c8dc5703202bf1474c0a",
+    [
+     32,
+     83,
+     87,
+     91,
+     95,
+     998,
+     1007,
+     1013,
+     1017,
+     1019,
+     1024,
+     1253,
+     1265,
+     2400,
+     2416,
+     2421,
+     4638,
+     4642,
+     4645,
+     4650,
+     4670
+    ]
+   ]
+  }
+ }
+}
+KS_SCRIPT
+echo "225b8c8cce4864218bc35f748721e1a2cf4537e9f7d995398dc3c785e63fe9f7  $stage/backport.json" | sha256sum -c --status
+cat > "$stage/upstream/LICENSE" <<'KS_SCRIPT'
+
+                                 Apache License
+                           Version 2.0, January 2004
+                        http://www.apache.org/licenses/
+
+   TERMS AND CONDITIONS FOR USE, REPRODUCTION, AND DISTRIBUTION
+
+   1. Definitions.
+
+      "License" shall mean the terms and conditions for use, reproduction,
+      and distribution as defined by Sections 1 through 9 of this document.
+
+      "Licensor" shall mean the copyright owner or entity authorized by
+      the copyright owner that is granting the License.
+
+      "Legal Entity" shall mean the union of the acting entity and all
+      other entities that control, are controlled by, or are under common
+      control with that entity. For the purposes of this definition,
+      "control" means (i) the power, direct or indirect, to cause the
+      direction or management of such entity, whether by contract or
+      otherwise, or (ii) ownership of fifty percent (50%) or more of the
+      outstanding shares, or (iii) beneficial ownership of such entity.
+
+      "You" (or "Your") shall mean an individual or Legal Entity
+      exercising permissions granted by this License.
+
+      "Source" form shall mean the preferred form for making modifications,
+      including but not limited to software source code, documentation
+      source, and configuration files.
+
+      "Object" form shall mean any form resulting from mechanical
+      transformation or translation of a Source form, including but
+      not limited to compiled object code, generated documentation,
+      and conversions to other media types.
+
+      "Work" shall mean the work of authorship, whether in Source or
+      Object form, made available under the License, as indicated by a
+      copyright notice that is included in or attached to the work
+      (an example is provided in the Appendix below).
+
+      "Derivative Works" shall mean any work, whether in Source or Object
+      form, that is based on (or derived from) the Work and for which the
+      editorial revisions, annotations, elaborations, or other modifications
+      represent, as a whole, an original work of authorship. For the purposes
+      of this License, Derivative Works shall not include works that remain
+      separable from, or merely link (or bind by name) to the interfaces of,
+      the Work and Derivative Works thereof.
+
+      "Contribution" shall mean any work of authorship, including
+      the original version of the Work and any modifications or additions
+      to that Work or Derivative Works thereof, that is intentionally
+      submitted to Licensor for inclusion in the Work by the copyright owner
+      or by an individual or Legal Entity authorized to submit on behalf of
+      the copyright owner. For the purposes of this definition, "submitted"
+      means any form of electronic, verbal, or written communication sent
+      to the Licensor or its representatives, including but not limited to
+      communication on electronic mailing lists, source code control systems,
+      and issue tracking systems that are managed by, or on behalf of, the
+      Licensor for the purpose of discussing and improving the Work, but
+      excluding communication that is conspicuously marked or otherwise
+      designated in writing by the copyright owner as "Not a Contribution."
+
+      "Contributor" shall mean Licensor and any individual or Legal Entity
+      on behalf of whom a Contribution has been received by Licensor and
+      subsequently incorporated within the Work.
+
+   2. Grant of Copyright License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      copyright license to reproduce, prepare Derivative Works of,
+      publicly display, publicly perform, sublicense, and distribute the
+      Work and such Derivative Works in Source or Object form.
+
+   3. Grant of Patent License. Subject to the terms and conditions of
+      this License, each Contributor hereby grants to You a perpetual,
+      worldwide, non-exclusive, no-charge, royalty-free, irrevocable
+      (except as stated in this section) patent license to make, have made,
+      use, offer to sell, sell, import, and otherwise transfer the Work,
+      where such license applies only to those patent claims licensable
+      by such Contributor that are necessarily infringed by their
+      Contribution(s) alone or by combination of their Contribution(s)
+      with the Work to which such Contribution(s) was submitted. If You
+      institute patent litigation against any entity (including a
+      cross-claim or counterclaim in a lawsuit) alleging that the Work
+      or a Contribution incorporated within the Work constitutes direct
+      or contributory patent infringement, then any patent licenses
+      granted to You under this License for that Work shall terminate
+      as of the date such litigation is filed.
+
+   4. Redistribution. You may reproduce and distribute copies of the
+      Work or Derivative Works thereof in any medium, with or without
+      modifications, and in Source or Object form, provided that You
+      meet the following conditions:
+
+      (a) You must give any other recipients of the Work or
+          Derivative Works a copy of this License; and
+
+      (b) You must cause any modified files to carry prominent notices
+          stating that You changed the files; and
+
+      (c) You must retain, in the Source form of any Derivative Works
+          that You distribute, all copyright, patent, trademark, and
+          attribution notices from the Source form of the Work,
+          excluding those notices that do not pertain to any part of
+          the Derivative Works; and
+
+      (d) If the Work includes a "NOTICE" text file as part of its
+          distribution, then any Derivative Works that You distribute must
+          include a readable copy of the attribution notices contained
+          within such NOTICE file, excluding those notices that do not
+          pertain to any part of the Derivative Works, in at least one
+          of the following places: within a NOTICE text file distributed
+          as part of the Derivative Works; within the Source form or
+          documentation, if provided along with the Derivative Works; or,
+          within a display generated by the Derivative Works, if and
+          wherever such third-party notices normally appear. The contents
+          of the NOTICE file are for informational purposes only and
+          do not modify the License. You may add Your own attribution
+          notices within Derivative Works that You distribute, alongside
+          or as an addendum to the NOTICE text from the Work, provided
+          that such additional attribution notices cannot be construed
+          as modifying the License.
+
+      You may add Your own copyright statement to Your modifications and
+      may provide additional or different license terms and conditions
+      for use, reproduction, or distribution of Your modifications, or
+      for any such Derivative Works as a whole, provided Your use,
+      reproduction, and distribution of the Work otherwise complies with
+      the conditions stated in this License.
+
+   5. Submission of Contributions. Unless You explicitly state otherwise,
+      any Contribution intentionally submitted for inclusion in the Work
+      by You to the Licensor shall be under the terms and conditions of
+      this License, without any additional terms or conditions.
+      Notwithstanding the above, nothing herein shall supersede or modify
+      the terms of any separate license agreement you may have executed
+      with Licensor regarding such Contributions.
+
+   6. Trademarks. This License does not grant permission to use the trade
+      names, trademarks, service marks, or product names of the Licensor,
+      except as required for reasonable and customary use in describing the
+      origin of the Work and reproducing the content of the NOTICE file.
+
+   7. Disclaimer of Warranty. Unless required by applicable law or
+      agreed to in writing, Licensor provides the Work (and each
+      Contributor provides its Contributions) on an "AS IS" BASIS,
+      WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or
+      implied, including, without limitation, any warranties or conditions
+      of TITLE, NON-INFRINGEMENT, MERCHANTABILITY, or FITNESS FOR A
+      PARTICULAR PURPOSE. You are solely responsible for determining the
+      appropriateness of using or redistributing the Work and assume any
+      risks associated with Your exercise of permissions under this License.
+
+   8. Limitation of Liability. In no event and under no legal theory,
+      whether in tort (including negligence), contract, or otherwise,
+      unless required by applicable law (such as deliberate and grossly
+      negligent acts) or agreed to in writing, shall any Contributor be
+      liable to You for damages, including any direct, indirect, special,
+      incidental, or consequential damages of any character arising as a
+      result of this License or out of the use or inability to use the
+      Work (including but not limited to damages for loss of goodwill,
+      work stoppage, computer failure or malfunction, or any and all
+      other commercial damages or losses), even if such Contributor
+      has been advised of the possibility of such damages.
+
+   9. Accepting Warranty or Additional Liability. While redistributing
+      the Work or Derivative Works thereof, You may choose to offer,
+      and charge a fee for, acceptance of support, warranty, indemnity,
+      or other liability obligations and/or rights consistent with this
+      License. However, in accepting such obligations, You may act only
+      on Your own behalf and on Your sole responsibility, not on behalf
+      of any other Contributor, and only if You agree to indemnify,
+      defend, and hold each Contributor harmless for any liability
+      incurred by, or claims asserted against, such Contributor by reason
+      of your accepting any such warranty or additional liability.
+
+   END OF TERMS AND CONDITIONS
+
+   APPENDIX: How to apply the Apache License to your work.
+
+      To apply the Apache License to your work, attach the following
+      boilerplate notice, with the fields enclosed by brackets "[]"
+      replaced with your own identifying information. (Don't include
+      the brackets!)  The text should be enclosed in the appropriate
+      comment syntax for the file format. We also recommend that a
+      file or class name and description of purpose be included on the
+      same "printed page" as the copyright notice for easier
+      identification within third-party archives.
+
+   Copyright [yyyy] [name of copyright owner]
+
+   Licensed under the Apache License, Version 2.0 (the "License");
+   you may not use this file except in compliance with the License.
+   You may obtain a copy of the License at
+
+       http://www.apache.org/licenses/LICENSE-2.0
+
+   Unless required by applicable law or agreed to in writing, software
+   distributed under the License is distributed on an "AS IS" BASIS,
+   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+   See the License for the specific language governing permissions and
+   limitations under the License.
+KS_SCRIPT
+echo "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30  $stage/upstream/LICENSE" | sha256sum -c --status
+cat > "$stage/upstream/NOTICE" <<'KS_SCRIPT'
+Keystone — Local AI Key & AI Port for UniFi Protect
+Copyright 2026 Keystone Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+
+This project is unofficial and is not affiliated with, endorsed by, or
+sponsored by Ubiquiti Inc. No vendor firmware, proprietary binaries, or
+vendor model weights are included.
+
+The dashboard ships third-party JavaScript, CSS, icons, and fonts. Their
+copyright notices and license texts are embedded in src/keystone/ui/index.html
+under the element ID third-party-notices, including in rendered demo copies.
+
+Upstream code attribution & third-party model acknowledgments:
+- Portions of Keystone's UniFi Protect UCP4 AI Key control, adoption/management
+  handlers, TLS pinning, worker/CLIP reverification, and AI Port adoption code
+  (specifically control.py, worker.py, aiport.py, and tls.py) are adapted from
+  Olli0103/unifi-protect-local-ai
+  (https://github.com/Olli0103/unifi-protect-local-ai), licensed under the
+  Apache License, Version 2.0, and modified for Keystone.
+- Find Anything semantic and image search uses CLIP ViT-L/14 ONNX weights
+  exported from OpenAI CLIP (MIT License) via Xenova/clip-vit-large-patch14
+  (https://huggingface.co/Xenova/clip-vit-large-patch14), pinned to an
+  immutable commit and verified by SHA-256 on download.
+- The optional LAION-2B profile uses the MIT-licensed OpenCLIP checkpoint
+  laion/CLIP-ViT-L-14-laion2B-s32B-b82K
+  (https://huggingface.co/laion/CLIP-ViT-L-14-laion2B-s32B-b82K) via the
+  immich-app/ViT-L-14__laion2b-s32b-b82k ONNX export
+  (https://huggingface.co/immich-app/ViT-L-14__laion2b-s32b-b82k), pinned to
+  commit e5110eda8c77f29d31f35237287eb7fe0b4508a0. SHA-256 digests:
+    textual/tokenizer.json  6d9109cc838977f3ca94a379eec36aecc7c807e1785cd729660ca2fc0171fb35
+    textual/model.onnx      6e2f5898775541b21035d50926d98adefbf289d1416c2076bced0eae0d08c386
+    visual/model.onnx       8c9582839bf76c0dbfc1b3a06aabb75cc88a00b50a6ce2d964c5f98d9e4b6ad4
+- Optional on-device ONVIF object detection uses official Apache-2.0 YOLOX
+  ONNX models from Megvii-BaseDetection/YOLOX
+  (https://github.com/Megvii-BaseDetection/YOLOX), verified by SHA-256 on
+  download.
+- AI Port package detection (`package` / `packageMaincam`) uses D-FINE Small
+  trained on Objects365 (ustc-community/dfine_s_obj365,
+  https://huggingface.co/ustc-community/dfine_s_obj365; Peterande/D-FINE,
+  https://github.com/Peterande/D-FINE), licensed under the Apache License,
+  Version 2.0. ONNX exports are downloaded lazily at runtime from
+  https://huggingface.co/onnx-community/dfine_s_obj365-ONNX (pinned to commit
+  a61e4cdfe4f9d3188a305d91e37dbf38688ffbb8) and verified by SHA-256 on download
+  and again before every load:
+  * `onnx/model_int8.onnx` (default `aiport.package_quantization: int8`),
+    SHA-256 3355fe77be41bca48937cd5bb100de51e1bfd894e67275f6d398cfda35624838
+  * `onnx/model_fp16.onnx` (`fp16`),
+    SHA-256 0acee6c44082a997bb3b7a70709bcba893e63f9f8337e9a02d0345a7c0e88c1e
+  * `onnx/model.onnx` (`fp32`),
+    SHA-256 372feaa33ac6ba67d7df8589628f6abc395b3c6981c4edc70dfcfe2949751120
+  These weights are NOT included in this repository.
+- Optional speech-to-text uses OpenAI Whisper (MIT License,
+  https://github.com/openai/whisper) ONNX exports from the onnx-community
+  Hugging Face repos (whisper-tiny / whisper-base / whisper-small,
+  https://huggingface.co/onnx-community), downloaded at runtime, pinned to
+  immutable commits, and verified by SHA-256. These weights are not included
+  in this repository.
+- AI Port speech detection (`alrmSpeak`) uses the Silero VAD v6.3 ONNX model
+  (snakers4/silero-vad, https://github.com/snakers4/silero-vad), licensed under
+  the MIT License (Copyright (c) 2020-present Silero Team). It is downloaded
+  at runtime from
+  https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad.onnx
+  (pinned to commit 63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01) and verified by
+  SHA-256 (f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31)
+  on download and before every load. The weights are NOT included in this
+  repository.
+- AI Port Smart Audio alarm detection (`alrmBark`, `alrmBabyCry`, `alrmSmoke`,
+  `alrmCmonx`, `alrmSiren`, `alrmBurglar`, `alrmCarHorn`, `alrmGlassBreak`)
+  uses Google Research YAMNet (https://github.com/tensorflow/models/tree/master/research/audioset/yamnet),
+  licensed under the Apache License, Version 2.0, exported to ONNX via
+  audiomagic/yamnet-onnx (https://huggingface.co/audiomagic/yamnet-onnx). It is
+  downloaded at runtime from
+  https://huggingface.co/audiomagic/yamnet-onnx/resolve/f25b741c2f0bdc6d7e6db24b5fddda23347dbafd/yamnet.onnx
+  (pinned to commit f25b741c2f0bdc6d7e6db24b5fddda23347dbafd) and verified by
+  SHA-256 (d3835ffbbd4a1bb3e777f0ca217b5007907f5171dd5d17c4236b95b2af8f908e)
+  on download and before every load. The weights are NOT included in this
+  repository. YAMNet's 521-class AudioSet ontology and class names
+  (https://research.google.com/audioset/, Google LLC) are licensed under CC-BY-4.0
+  (Creative Commons Attribution 4.0 International).
+- Optional OpenCV Zoo face models are YuNet (MIT) and SFace (Apache-2.0).
+  Keystone downloads the ONNX weights from opencv/opencv_zoo at
+  48b10fa505aeb51fbd127fc60a5c660040e823b7 and verifies their SHA-256.
+  The model authors' license texts are in models/face_detection_yunet/LICENSE
+  and models/face_recognition_sface/LICENSE at https://github.com/opencv/opencv_zoo.
+- Optional local face recognition uses InsightFace SCRFD (det_2.5g / det_500m)
+  and ArcFace (w600k_r50 / w600k_mbf) ONNX weights from the official
+  deepinsight/insightface v0.7 release
+  (https://github.com/deepinsight/insightface), downloaded at runtime and
+  verified by SHA-256. These weights are NOT included in this repository and
+  are provided by InsightFace for non-commercial research purposes only;
+  users enabling `faces:` are responsible for complying with that license.
+- Optional Face Image Enhancement (`enhance.backend: gfpgan`) uses GFPGAN v1.4
+  (TencentARC/GFPGAN, https://github.com/TencentARC/GFPGAN), licensed under the
+  Apache License, Version 2.0. v1.4 uses the "Clean" StyleGAN2 generator and
+  none of the NVIDIA-licensed CUDA ops listed among GFPGAN's third-party
+  components. The ONNX export is downloaded at runtime from
+  https://huggingface.co/neurobytemind/GFPGANv1.4.onnx (Apache-2.0 model card),
+  pinned to commit e3fd467e3a83420614abb9bf0b1c2c3addd359bc and verified by
+  SHA-256 (cd7311b8d9e13cdb1e208b12363182da58c7bf45e26d1aa67bbeac4751aae92e)
+  before it is loaded. The weights are NOT included in this repository.
+- Optional license plate recognition (`lpr:`) downloads these weights at runtime.
+  They are verified by SHA-256 on download and again before every load, and are
+  NOT included in this repository:
+  * Plate detector (default `lpr.detector: yolox_tiny`): open-lpr
+    `plate_yolox_tiny_640.onnx`, a YOLOX-tiny model trained with the Apache-2.0
+    YOLOX codebase (Megvii-BaseDetection/YOLOX). Licensed under the Apache
+    License, Version 2.0 (LICENSE and NOTICE in the model repository; the model
+    card states that no Ultralytics/AGPL weights or code were used). Source:
+    https://huggingface.co/faisalthaheem/open-lpr-models/resolve/aed0df35ec2891c5a90437041ebeadb592cc516b/onnx/plate_yolox_tiny_640.onnx
+    (pinned to commit aed0df35ec2891c5a90437041ebeadb592cc516b), SHA-256
+    e5350bb2152eb44fa129b2438d1e39bbbf3c27accfe51cd893ce6e17d028d0b9.
+  * Plate detector (optional `lpr.detector: yolox_s`): Autolane
+    `yolox_plates_s.onnx`, YOLOX-S fine-tuned on US license plates. Licensed
+    under the Apache License, Version 2.0 (model card). Source:
+    https://huggingface.co/autolane/yolox-s-alpr/resolve/72332940134a1afd244576e09f84dc8fe94414a2/yolox_plates_s.onnx
+    (pinned to commit 72332940134a1afd244576e09f84dc8fe94414a2), SHA-256
+    f9302f8c9a951861cf5e1266951d3962ce299b6636e73fa32032ffe38fe90ee7.
+  * Plate OCR: fast-plate-ocr (ankandrew/fast-plate-ocr,
+    https://github.com/ankandrew/fast-plate-ocr), MIT License, Copyright (c)
+    2024 ankandrew. The maintainer states the fast-plate-ocr model weights are
+    MIT as well. Release `arg-plates` assets:
+    https://github.com/ankandrew/fast-plate-ocr/releases/download/arg-plates/cct_s_v2_global.onnx
+    (default `lpr.ocr_model: cct_s_v2`), SHA-256
+    384bbbd2cea3ef54761d3df70822ef3a349ee1a112aeafddbe0e3ba06bc6e47b, and
+    https://github.com/ankandrew/fast-plate-ocr/releases/download/arg-plates/cct_xs_v2_global.onnx
+    (`cct_xs_v2`), SHA-256
+    8031afb5fdc6b4d80462c9d542f1284ebd2cfddf5dbacd62609848d7e2855f44.
+  The YOLOv9 plate detectors from ankandrew/open-image-models are intentionally
+  not used: their maintainer has stated they were trained and exported with a fork
+  of the GPL-3.0 WongKinYiu/yolov9 code.
+- src/keystone/data/ram_tags.txt lists the 5,375 enabled English tag strings
+  recognized by UniFi Protect's Recognize Anything (RAM) tag filter API,
+  extracted from UniFi Protect's enabled tag vocabulary (excluding internal
+  IDs and CSV metadata) strictly for tag-name interoperability. UniFi Protect
+  is a trademark of Ubiquiti Inc.; inclusion of these interoperability tag
+  strings does not imply affiliation with or endorsement by Ubiquiti Inc.
+KS_SCRIPT
+echo "01cfb239a15fcb6d6acf89e0b0c2b8089eb7ebab735ec0a268d267b594594b85  $stage/upstream/NOTICE" | sha256sum -c --status
 }
 # The embedded scripts have already been verified and staged in $stage.
 confirm(){
@@ -1899,7 +3818,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -1917,10 +3836,18 @@ launch(){
    echo "25) Live dashboard"
    echo "26) Vision status    27) Compare FP32 and INT8 (test only)"
    echo "28) Memory mode on   29) Memory mode off"
+   echo "30) Backport status  31) Apply backport  32) Restore pre-backport sources"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
   read -r -p 'Selection (Enter to quit): ' choice </dev/tty
+ fi
+ if [[ -e $base/backport-original.json ]]; then
+  case $choice in
+   10|12|16|18|20|22|23|24|low-power|low-power-off|adaptive-enable|adaptive-off|lpr-enable|lpr-off|lpr-au|lpr-monitor)
+    echo 'Use backport-off before changing low-power, scheduler or plate patches. Reapply afterwards.' >&2
+    return 1;;
+  esac
  fi
  if [[ -e $base/lpr-original.json ]]; then
   case $choice in
@@ -1930,6 +3857,11 @@ launch(){
   esac
  fi
  case $choice in
+  30|backport-status) python3 -B "$stage/backport.py" status;;
+  31|backport-on)
+   if confirm 'Apply experimental camera, LPR and privacy updates and restart Keystone?'; then python3 -B "$stage/backport.py" on; fi;;
+  32|backport-off)
+   if confirm 'Restore pre-backport sources and restart Keystone?'; then python3 -B "$stage/backport.py" off; fi;;
   26|vision-status) python3 -B "$stage/vision.py" vision-status;;
   27|vision-test)
    if confirm 'Run synthetic CPU comparison? Downloads 11.9 MB. No restart.'; then python3 -B "$stage/vision.py" vision-test; fi;;
