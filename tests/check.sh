@@ -46,3 +46,4 @@ python3 -B tests/adaptive-check.py
 python3 -B tests/plate-check.py
 python3 -B tests/vision-check.py
 python3 -B tests/backport-check.py
+python3 -B tests/quality-check.py

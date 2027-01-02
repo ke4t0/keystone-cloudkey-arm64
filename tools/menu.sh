@@ -14,7 +14,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off|quality-status|quality-on|quality-filter|quality-off|reid-test [reference same different]]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -33,6 +33,8 @@ launch(){
    echo "26) Vision status    27) Compare FP32 and INT8 (test only)"
    echo "28) Memory mode on   29) Memory mode off"
    echo "30) Backport status  31) Apply backport  32) Restore pre-backport sources"
+   echo "33) Quality status   34) Quality on (observe speech)   35) Filter non-speech"
+   echo "36) Quality off      37) Isolated OSNet test"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
@@ -53,6 +55,15 @@ launch(){
   esac
  fi
  case $choice in
+  33|quality-status) python3 -B "$stage/quality.py" status;;
+  34|quality-on)
+   if confirm 'Enable face enhancement, frame ranking, OCR retries and observe speech? Downloads 2.2 MB and restarts.'; then python3 -B "$stage/quality.py" observe; fi;;
+  35|quality-filter)
+   if confirm 'Allow VAD to skip audio? Quiet speech may be missed. Restarts Keystone.'; then python3 -B "$stage/quality.py" filter; fi;;
+  36|quality-off)
+   if confirm 'Restore original runtime and restart Keystone?'; then python3 -B "$stage/quality.py" off; fi;;
+  37|reid-test)
+   if confirm 'Run isolated OSNet test? Downloads 0.91 MB. No restart.'; then python3 -B "$stage/quality.py" reid "${@:2}"; fi;;
   30|backport-status) python3 -B "$stage/backport.py" status;;
   31|backport-on)
    if confirm 'Apply experimental camera, LPR and privacy updates and restart Keystone?'; then python3 -B "$stage/backport.py" on; fi;;

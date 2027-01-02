@@ -3455,6 +3455,429 @@ cat > "$stage/backport.json" <<'KS_SCRIPT'
 }
 KS_SCRIPT
 echo "225b8c8cce4864218bc35f748721e1a2cf4537e9f7d995398dc3c785e63fe9f7  $stage/backport.json" | sha256sum -c --status
+cat > "$stage/quality.py" <<'KS_SCRIPT'
+"""Reversible quality settings for the pinned CloudKey runtime."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+
+import adaptive as host
+import backport
+from adaptive import BASE, ROOT, require
+
+SOURCE = host.WORKER.with_name('app.py')
+BACKUP = BASE/'quality-before.py'
+PIN = '9714e2c17539e0e06e5dbfb15a01c8e203d23a379818e868d4cfed42f3f584d2'
+MODELS = ROOT/'opt/ks64-quality'
+WEIGHTS = {
+    'silero': (2204103,'f6f4407b41e05e277e7f5cfd9b9ae957b1dfe763c6076a934734c0b448e09b31',
+        'https://raw.githubusercontent.com/snakers4/silero-vad/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01/src/silero_vad/data/silero_vad.onnx'),
+    'osnet': (907169,'e78604f4ccda49b8f41cd0f8f7303800ce75d2361895ebb0729513c1bf53d277',
+        'https://huggingface.co/anriha/osnet_x0_25_msmt17/resolve/1e22b925c70caa5591e9fab3f5540af8484bcad8/osnet_x0_25_msmt17.onnx')
+}
+
+
+def install(name):
+    size,digest,url = WEIGHTS[name]
+    require(MODELS.resolve()==MODELS,'Unexpected model path.')
+    if not MODELS.exists():
+        MODELS.mkdir(mode=0o755)
+        MODELS.chmod(0o755)
+    require(MODELS.stat().st_uid==0 and MODELS.stat().st_mode & 0o022==0,'Unsafe model directory.')
+    path = MODELS/(name+'.onnx')
+    require(not path.is_symlink(),'Unexpected model symlink.')
+    if path.exists():
+        require(path.is_file() and path.stat().st_size==size,'Unexpected model file.')
+        data = path.read_bytes()
+    else:
+        data = subprocess.check_output(['curl','-q','-fsSL','--proto','=https','--max-time','150',
+                                        '--max-filesize',str(size),url])
+    require(len(data)==size and hashlib.sha256(data).hexdigest()==digest,'Model verification failed.')
+    if not path.exists():
+        host.atomic(path,data,0o644)
+
+
+def patch(raw,mode):
+    require(hashlib.sha256(raw).hexdigest()==PIN,'Unsupported app.py. No changes made.')
+    require(mode in ('observe','filter'),'Unknown VAD mode.')
+    edit = host.lib['replace_one']
+    src = raw.decode()
+    helper = Path(__file__).with_name('quality_runtime.py').read_text()
+    src = edit(src,'class KeystoneRuntime:',helper+'\n\nclass KeystoneRuntime:')
+    src = edit(src,'        self.config = config.resolve_defaults()',f'''        self.cloudkey_quality = CloudKeyQuality({mode!r})
+        config.enhance.enabled = True
+        config.enhance.backend = "pillow"
+        config.enhance.auto_download = False
+        config.enhance.preload = False
+        self.config = config.resolve_defaults()''')
+    src = edit(src,'            self.search = SearchService(','''            self.cloudkey_quality.attach(self)
+            self.search = SearchService(''')
+    src = edit(src,'            "lpr": self._lpr_status(),','''            "lpr": self._lpr_status(),
+            "cloudkeyQuality": self.cloudkey_quality.report(),''')
+    return src.encode()
+
+
+def inspect():
+    require(SOURCE.resolve()==SOURCE and not BACKUP.is_symlink(),'Unexpected filesystem layout.')
+    current = SOURCE.read_bytes()
+    original = BACKUP.read_bytes() if BACKUP.exists() else current
+    variants = {mode:patch(original,mode) for mode in ('observe','filter')}
+    variants['off'] = original
+    require(current in variants.values(),'Unrecognised app.py edit. Backup preserved.')
+    return current,variants
+
+
+def report(s):
+    info = s.get('cloudkeyQuality',{'mode':'off'})
+    e = s.get('enhance',{})
+    print(json.dumps(dict(quality=info, enhancement={k:e.get(k) for k in
+        ('enabled','backend','enhanced','failed')},speechReady=s.get('stt',{}).get('ready',False),
+        connected=s['control']['connected'],search=s['search']['connected'],
+        availableMiB=host.memory(),backupPresent=BACKUP.exists()),indent=2))
+
+
+def verify(before,mode):
+    deadline = time.monotonic()+180
+    while time.monotonic()<deadline:
+        time.sleep(5)
+        try:
+            s = host.status()
+            if (s.get('cloudkeyQuality',{}).get('mode','off')==mode and
+                    (mode=='off' or s.get('enhance',{}).get('backend')=='pillow')
+                    and backport.healthy(before,s)):
+                return s
+        except (KeyError,OSError,ValueError,subprocess.SubprocessError):
+            continue
+    raise RuntimeError('Quality restart check timed out.')
+
+
+def change(mode):
+    current,variants = inspect()
+    previous = next(k for k,v in variants.items() if v==current)
+    if mode=='off':
+        require(BACKUP.exists(),'No quality backup.')
+    try:
+        before = host.status()
+    except (OSError,ValueError,subprocess.SubprocessError):
+        if mode!='off':
+            raise
+        before = {}
+    if mode!='off':
+        require(before['control']['connected'] and before['search']['connected'],'Reconnect first.')
+        require(not (previous=='off' and before.get('enhance',{}).get('enabled')
+                     and before['enhance'].get('backend')!='pillow'),'Custom enhancement already enabled.')
+        if previous==mode and before.get('cloudkeyQuality',{}).get('mode')==mode:
+            return report(before)
+        if mode=='filter':
+            require(previous=='observe' and before.get('stt',{}).get('ready') and
+                    before.get('cloudkeyQuality',{}).get('vadChecked',0)>0,
+                    'Run observation mode with speech events first.')
+        install('silero')
+    desired = variants[mode]
+    backport.check_compile({'app':desired.decode()})
+    require(SOURCE.read_bytes()==current,'Source changed during checks.')
+    if not BACKUP.exists():
+        host.atomic(BACKUP,current,0o600)
+    print('Restarting Keystone and checking the active services.',flush=True)
+    try:
+        host.atomic(SOURCE,desired,0o644)
+        host.restart()
+        after = verify(before,mode)
+    except BaseException:
+        if mode!='off':
+            require(SOURCE.read_bytes() in (current,desired),'Unexpected edit. Backup retained.')
+            host.atomic(SOURCE,current,0o644)
+            host.restart()
+            verify(before,previous)
+            if previous=='off':
+                BACKUP.unlink()
+            print('Previous mode restored.',file=sys.stderr)
+        else:
+            print('Backup retained. Check service and retry quality-off.',file=sys.stderr)
+        raise
+    if mode=='off':
+        BACKUP.unlink()
+    report(after)
+
+
+def reid(paths):
+    require(len(paths) in (0,3),'Provide no files or three cropped images: reference, same, different.')
+    require(host.memory()>=320,'Retry when at least 320 MiB is available.')
+    payload = bytearray()
+    for name in paths:
+        p = Path(name)
+        require(not p.is_symlink() and p.is_file() and 0<p.stat().st_size<=4194304,'Invalid crop file.')
+        data = p.read_bytes()
+        payload.extend(len(data).to_bytes(4,'big'))
+        payload.extend(data)
+    install('osnet')
+    code = Path(__file__).with_name('reid_probe.py').read_text()
+    subprocess.run(['unshare','--net','chroot','--userspec=10001:10001',str(ROOT),'/usr/bin/env',
+        '-i','OPENBLAS_NUM_THREADS=1','OMP_NUM_THREADS=2','MALLOC_ARENA_MAX=2',
+        '/usr/local/bin/python3','-I','-B','-c',code,'/opt/ks64-quality/osnet.onnx']+
+        (['crops'] if paths else []),input=bytes(payload),timeout=120,check=True)
+
+
+if __name__=='__main__':
+    try:
+        require(os.geteuid()==0 and BASE.resolve()==BASE and BASE.stat().st_uid==0 and
+                BASE.stat().st_mode & 0o777==0o700 and (BASE/'ready').is_file(),'Expected installed system.')
+        with open('/run/ks64lab.lock','a') as lock:
+            fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
+            action=sys.argv[1]
+            if action=='reid':
+                reid(sys.argv[2:])
+            elif action=='status':
+                inspect()
+                report(host.status())
+            else:
+                change(action)
+    except subprocess.SubprocessError as exc:
+        sys.exit('Command failed or timed out: '+exc.cmd[0])
+    except (OSError,ValueError,KeyError,RuntimeError) as exc:
+        sys.exit(str(exc))
+KS_SCRIPT
+echo "4d6a2268533bac199994e600e72b08d26282b95a02140b566061de70489a3d9f  $stage/quality.py" | sha256sum -c --status
+cat > "$stage/quality_runtime.py" <<'KS_SCRIPT'
+# CloudKey CPU-only extensions. Embedded into the pinned runtime by quality.py.
+import threading as _ks_threading
+
+
+class CloudKeyQuality:
+    def __init__(self, mode):
+        self.mode = mode
+        self.lock = _ks_threading.Lock()
+        self.session = None
+        self.counts = dict.fromkeys((
+            'frameComparisons','frameChanges','ocrRetries','ocrRecovered',
+            'vadChecked','vadNegative','vadNegativeWithSegments','vadSkipped',
+            'vadErrors','frameErrors','ocrErrors'),0)
+
+    def count(self, key):
+        with self.lock:
+            self.counts[key] += 1
+
+    def report(self):
+        with self.lock:
+            return dict(self.counts,mode=self.mode,vadLoaded=self.session is not None)
+
+    @staticmethod
+    def frame_score(data, boxes):
+        from PIL import Image, ImageStat
+        from io import BytesIO
+        import numpy as np
+        with Image.open(BytesIO(data)) as img:
+            if img.width*img.height > 16000000:
+                return 0
+            img.draft('L',(480,270))
+            x,y,r,b = max(boxes,key=lambda v:(v[2]-v[0])*(v[3]-v[1]))
+            region = img.crop((int(x*img.width),int(y*img.height),int(r*img.width),int(b*img.height))).convert('L')
+            if min(region.size)<8:
+                return 0
+            region.thumbnail((128,128))
+            lum = ImageStat.Stat(region).mean[0]
+            a = np.asarray(region,dtype=np.float32)
+            edges = 4*a[1:-1,1:-1]-a[2:,1:-1]-a[:-2,1:-1]-a[1:-1,2:]-a[1:-1,:-2]
+            return float(edges.var()) * max(.1,1-abs(lum-128)/135) * ((r-x)*(b-y))**.5
+
+    def rank(self, cache, priority, boxes, regions):
+        order = list(dict.fromkeys(t for t in [*priority,*sorted(cache)] if t in cache))[:3]
+        if len(order)<2 or not boxes:
+            return priority
+        # Only compare the same subject. Never replace an earlier multi-person frame.
+        if len({row[1] for row in boxes})!=1:
+            return priority
+        scores = [(self.frame_score(cache[t],rects),t) for t in order if (rects:=regions(boxes,t))]
+        if len(scores)<2 or scores[0][1]!=order[0]:
+            return priority
+        self.count('frameComparisons')
+        best,t = max(scores,key=lambda pair:pair[0])
+        if best > 1.25*scores[0][0] and best>0:
+            self.count('frameChanges')
+            return [t,*priority]
+        return priority
+
+    @staticmethod
+    def variants(crop):
+        from PIL import Image, ImageFilter, ImageOps, ImageStat
+        grey = crop.convert('L')
+        grey.thumbnail((384,144))
+        smooth = grey.filter(ImageFilter.GaussianBlur(.85))
+        contrast = ImageOps.autocontrast(smooth,cutoff=1)
+        if ImageStat.Stat(grey).mean[0]<95:
+            contrast = contrast.point([round(255*(i/255)**.72) for i in range(256)])
+        # Fit the slope of high-contrast strokes to correct mild camera roll only.
+        import numpy as np
+        import math
+        a = np.asarray(contrast,dtype=np.float32)
+        if min(a.shape)<8:
+            return None
+        y,x = np.nonzero(np.abs(np.diff(a,axis=1))>55)
+        if len(x)>20 and x.std()>a.shape[1]*.14:
+            slope = float(((x-x.mean())*(y-y.mean())).mean()/x.var())
+            angle = math.degrees(math.atan(slope))
+            if 1.5<=abs(angle)<=10:
+                contrast = contrast.rotate(angle,Image.Resampling.BICUBIC,expand=True,
+                                           fillcolor=int(np.median(a)))
+        sharp = ImageOps.autocontrast(grey.filter(ImageFilter.MedianFilter(3)),cutoff=2)
+        sharp = sharp.filter(ImageFilter.UnsharpMask(radius=2,percent=60,threshold=4))
+        return [contrast.convert('RGB'),sharp.convert('RGB')]
+
+    def retry(self, original, crops, reads, threshold, formats=()):
+        # Bound extra CPU. Keep the original reading unless both transforms agree.
+        budget = 2
+        for i,read in enumerate(reads):
+            if budget==0:
+                break
+            if read.candidates and read.candidates[0][1]>=threshold:
+                continue
+            images = self.variants(crops[i])
+            if not images:
+                continue
+            budget -= 1
+            self.count('ocrRetries')
+            a,b = original(images)
+            if not a.candidates or not b.candidates:
+                continue
+            text,score = a.candidates[0]
+            floor = min(score,b.candidates[0][1])
+            supported = any(t==text for t,_ in read.candidates[:3])
+            au = any(fmt.key=='au' and fmt.matches(text) for fmt in formats)
+            if (text==b.candidates[0][0] and floor>=threshold
+                    and (supported or (au and floor>=.95))):
+                reads[i] = min((a,b),key=lambda r:r.candidates[0][1])
+                self.count('ocrRecovered')
+        return reads
+
+    def speech(self, audio):
+        import numpy as np
+        if self.session is None:
+            import onnxruntime as ort
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+            opts.add_session_config_entry('session.intra_op.allow_spinning','0')
+            self.session = ort.InferenceSession('/opt/ks64-quality/silero.onnx',opts,
+                                                providers=['CPUExecutionProvider'])
+        state = np.zeros((2,1,128),dtype=np.float32)
+        sr = np.array(16000,dtype=np.int64)
+        samples = np.pad(np.asarray(audio,dtype=np.float32),(64,(-len(audio))%512))
+        for start in range(0,len(audio),512):
+            score,state = self.session.run(None,dict(input=samples[None,start:start+576],state=state,sr=sr))
+            prob = float(score.item())
+            if not 0<=prob<=1:
+                raise ValueError('Invalid VAD result')
+            if prob>=.20:
+                return True
+        return False
+
+    def transcribe(self, original, audio):
+        if len(audio)<8000 or len(audio)>480000:
+            return original(audio)
+        try:
+            voiced = self.speech(audio)
+            self.count('vadChecked')
+        except Exception:
+            self.count('vadErrors')
+            return original(audio)
+        if not voiced:
+            self.count('vadNegative')
+            if self.mode=='filter':
+                self.count('vadSkipped')
+                return []
+        result = original(audio)
+        if not voiced and result:
+            self.count('vadNegativeWithSegments')
+        return result
+
+    def attach(self, runtime):
+        import asyncio
+        from .worker import collect_person_boxes, face_search_regions, event_may_contain_people
+        if runtime.faces is not None:
+            scan = runtime.worker._scan_faces
+            async def select(body,frame_cache,*,clip_start,clip_end,priority_ts):
+                try:
+                    if len(frame_cache)>1 and event_may_contain_people(body):
+                        boxes = collect_person_boxes(body,clip_start,clip_end)
+                        priority_ts = await asyncio.to_thread(self.rank,frame_cache,priority_ts,boxes,face_search_regions)
+                except Exception:
+                    self.count('frameErrors')
+                return await scan(body,frame_cache,clip_start=clip_start,clip_end=clip_end,priority_ts=priority_ts)
+            runtime.worker._scan_faces = select
+        if runtime.lpr is not None:
+            ocr = runtime.lpr._ocr
+            def refine(crops,*args,**kwargs):
+                reads = ocr(crops,*args,**kwargs)
+                try:
+                    return self.retry(ocr,crops,list(reads),runtime.config.lpr.min_ocr_confidence,
+                                      runtime.lpr.plate_formats)
+                except Exception:
+                    self.count('ocrErrors')
+                    return reads
+            runtime.lpr._ocr = refine
+        if runtime.stt is not None and runtime.config.stt.backend=='onnx':
+            transcribe = runtime.stt._transcribe_sync
+            gate = _ks_threading.Lock()
+            def check(audio):
+                with gate:
+                    return self.transcribe(transcribe,audio)
+            runtime.stt._transcribe_sync = check
+KS_SCRIPT
+echo "f192ace7d9d161e7021bb5aff677fea2785e8b85b8f7a2c1c7089246d09879e0  $stage/quality_runtime.py" | sha256sum -c --status
+cat > "$stage/reid_probe.py" <<'KS_SCRIPT'
+"""Standalone OSNet comparison. No database, network, camera or live model access."""
+from io import BytesIO
+import json
+import sys
+import time
+import numpy as np
+import onnxruntime as ort
+from PIL import Image, ImageOps
+
+ort.disable_telemetry_events()
+opts = ort.SessionOptions()
+opts.intra_op_num_threads = 2
+opts.inter_op_num_threads = 1
+opts.add_session_config_entry('session.intra_op.allow_spinning','0')
+session = ort.InferenceSession(sys.argv[1],opts,providers=['CPUExecutionProvider'])
+if session.get_inputs()[0].shape != [16,3,256,128]:
+    raise ValueError('Unexpected OSNet shape')
+batch = np.zeros((16,3,256,128),dtype=np.float32)
+real = len(sys.argv)>2
+if real:
+    for i in range(3):
+        size = int.from_bytes(sys.stdin.buffer.read(4),'big')
+        if not 0<size<=4194304:
+            raise ValueError('Invalid crop')
+        with Image.open(BytesIO(sys.stdin.buffer.read(size)),formats=['JPEG','PNG']) as im:
+            if im.width*im.height>4096000:
+                raise ValueError('Crop too large')
+            rgb = ImageOps.exif_transpose(im).convert('RGB').resize((128,256),Image.Resampling.BILINEAR)
+            pixels = np.asarray(rgb,dtype=np.float32)/255
+            batch[i] = ((pixels-[.485,.456,.406])/[.229,.224,.225]).transpose(2,0,1)
+else:
+    batch[:3] = np.random.default_rng(42).standard_normal((3,3,256,128))
+batch[3] = batch[0]
+start = time.monotonic()
+out = session.run(None,{'input':batch})[0]
+elapsed = int((time.monotonic()-start)*1000)
+if out.shape!=(16,512) or not np.isfinite(out).all() or not np.allclose(out[0],out[3],atol=1e-5):
+    raise ValueError('Invalid output or repeatability failure')
+norm = np.linalg.norm(out[:3],axis=1,keepdims=True)
+if (norm<1e-7).any():
+    raise ValueError('Empty embedding')
+a,b,c = out[:3]/norm
+report = dict(input='local crops' if real else 'synthetic',batchMs=elapsed,
+              batchSize=16,dimensions=512,repeatable=True,liveIndexChanged=False)
+if real:
+    report.update(samePairCosine=round(float(a@b),4),differentPairCosine=round(float(a@c),4))
+print(json.dumps(report,indent=2))
+KS_SCRIPT
+echo "634ab0a5ad9109d7e614951e47f8a4fb8d49013c34d25ed9e9bb6308dcdf50b8  $stage/reid_probe.py" | sha256sum -c --status
 cat > "$stage/upstream/LICENSE" <<'KS_SCRIPT'
 
                                  Apache License
@@ -3818,7 +4241,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off|quality-status|quality-on|quality-filter|quality-off|reid-test [reference same different]]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -3837,6 +4260,8 @@ launch(){
    echo "26) Vision status    27) Compare FP32 and INT8 (test only)"
    echo "28) Memory mode on   29) Memory mode off"
    echo "30) Backport status  31) Apply backport  32) Restore pre-backport sources"
+   echo "33) Quality status   34) Quality on (observe speech)   35) Filter non-speech"
+   echo "36) Quality off      37) Isolated OSNet test"
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
@@ -3857,6 +4282,15 @@ launch(){
   esac
  fi
  case $choice in
+  33|quality-status) python3 -B "$stage/quality.py" status;;
+  34|quality-on)
+   if confirm 'Enable face enhancement, frame ranking, OCR retries and observe speech? Downloads 2.2 MB and restarts.'; then python3 -B "$stage/quality.py" observe; fi;;
+  35|quality-filter)
+   if confirm 'Allow VAD to skip audio? Quiet speech may be missed. Restarts Keystone.'; then python3 -B "$stage/quality.py" filter; fi;;
+  36|quality-off)
+   if confirm 'Restore original runtime and restart Keystone?'; then python3 -B "$stage/quality.py" off; fi;;
+  37|reid-test)
+   if confirm 'Run isolated OSNet test? Downloads 0.91 MB. No restart.'; then python3 -B "$stage/quality.py" reid "${@:2}"; fi;;
   30|backport-status) python3 -B "$stage/backport.py" status;;
   31|backport-on)
    if confirm 'Apply experimental camera, LPR and privacy updates and restart Keystone?'; then python3 -B "$stage/backport.py" on; fi;;

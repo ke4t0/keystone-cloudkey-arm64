@@ -34,6 +34,8 @@ Choose **25** for a live dashboard or **19** for a five-minute benchmark. Use **
 
 **Optional camera update.** Check compatibility with **30**, apply with **31** and restore with **32**. See the [camera and plate backport guide](GUIDE.md#camera-and-plate-backport) before restarting.
 
+**[Quality mode](GUIDE.md#quality-mode)** adds local face enhancement, frame selection and plate retries. Start with **34** to observe speech decisions, then check **33**. **37** tests OSNet independently of live search.
+
 **Test status.** Live indexing, Find Anything, AI Port detections and speech segments have been observed on hardware. The add-ons are experimental. Scheduling gains, continuous recording, face matching, ReID and plate recognition accuracy still need validation.
 
 ## Recovery and privacy

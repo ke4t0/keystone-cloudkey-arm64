@@ -21,6 +21,41 @@ Run the launcher again whenever you want to change a setting. Enabling or restor
 | Vision | **26** Status · **27** Compare | Synthetic FP32 and INT8 test only. Live search keeps FP32. |
 | [Memory mode](#memory-mode) | **28** Enable · **29** Restore | Unloads idle search text and reduces batch sizes. Both actions restart Keystone. |
 | [Camera and plate backport](#camera-and-plate-backport) | **30** Check · **31** Apply · **32** Restore | Experimental. Apply after configuring the other add-ons. |
+| [Quality mode](#quality-mode) | **33–36** | Face enhancement, plate retries and speech observation or filtering. |
+| [ReID test](#isolated-person-reid-test) | **37** | Standalone CPU test. |
+
+## Quality mode
+
+Start with one CloudKey. Let any benchmark finish first. This optional extension works alongside the camera backport. Use the same launcher for activation and rollback. It backs up the pinned application file and leaves the existing configuration, adoption state and database alone.
+
+| Menu | Command | Effect |
+| --- | --- | --- |
+| 33 | `quality-status` | Show aggregate counters and the active mode. |
+| 34 | `quality-on` | Enable frame selection, Pillow enhancement and plate retries. Observe speech decisions without suppressing any jobs. |
+| 35 | `quality-filter` | Allow the detector to skip likely non-speech clips after observation. |
+| 36 | `quality-off` | Restore the pre-quality application file. |
+| 37 | `reid-test` | Run a separate OSNet probe without changing Protect or restarting services. |
+
+Options 34–36 restart Keystone, interrupt streams and reset counters. A failed activation attempts to restore the previous mode and verify that services reconnect. Unknown source edits stop the operation. Option 36 also works when the status endpoint is down. If a restart is interrupted, retry 36. Downloaded weights remain available locally.
+
+### Check the results
+
+- **Faces.** Use a person event followed by an enhancement request in Protect. `enhancement.enhanced` counts completed enhancements. Pillow adjusts contrast and sharpness for display. Recognition uses original images. For eligible single-track events, compare up to three cached frames with head regions. A new frame must score over 25% higher to change priority. Single-frame events cannot benefit. Check `frameComparisons` and `frameChanges`.
+- **Plates.** For up to two weak or empty crops per OCR batch, retry two contrast and denoising treatments, with limited tilt correction. Both readings must agree and meet the existing threshold. The text must be among the original top three or match an enabled Australian hint with both scores at least 0.95. Personalised plates remain eligible. Existing voting and stationary filtering still run. `ocrRecovered` counts recovered crop reads, including possible repeats. Verify actual uploads and false readings against footage.
+- **Speech.** Local ONNX Whisper must already be active. Option 34 downloads and verifies [Silero VAD](https://github.com/snakers4/silero-vad/tree/63d4a2a7bfce8cd9bb39ed8fa0afcb5236d73e01) (2.2 MB, MIT). The first eligible clip loads the model. It checks clips from 0.5 to 30 seconds and passes through other lengths or detector errors. Audio passed to Whisper retains its timing. Compare `vadNegative` with `vadNegativeWithSegments` during daytime and night-time speech, including quiet voices. If the latter rises, review transcripts and leave observation enabled. The detector can miss speech. Filtering can increase empty responses. Return to observation with 34.
+- Monitor CPU, available memory and dropped frames with option 25. Additional OCR work and speech observation cost CPU. Check both AI Key and AI Port after activation.
+
+### Isolated person ReID test
+
+Option 37 downloads and verifies the [OSNet x0.25 ONNX export](https://huggingface.co/anriha/osnet_x0_25_msmt17/tree/1e22b925c70caa5591e9fab3f5540af8484bcad8) (0.91 MB, model card lists MIT). Review the model and dataset terms before use. The model uses a fixed batch of 16. This test uses two CPU threads in a separate network namespace with no connection to Protect.
+
+```bash
+bash run.sh reid-test
+# Optional local comparison with three authorised, cropped full-body images
+bash run.sh reid-test reference.jpg same-person.jpg different-person.jpg
+```
+
+The default test checks shape, latency and repeatability with synthetic inputs. The optional test uses RGB, 128 × 256 pixels and ImageNet normalisation. Use JPEG or PNG images under 4 MiB and 4 megapixels each. Compare scores across several scenes. A higher score indicates closer embeddings. No identity threshold is calibrated. The probe emits aggregate numbers and writes no images or embeddings. It does not enable live ReID or modify the search index.
 
 ## Camera and plate backport
 

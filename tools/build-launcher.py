@@ -10,7 +10,7 @@ trap 'rm -rf -- "$stage"' EXIT
 stage_files(){
 mkdir -p "$stage/upstream"
 """
-for name in ('install.sh', 'enable-boot.sh', 'keystone-aiport.sh', 'low-power.py', 'transcription.py', 'adaptive.py', 'scheduler.py', 'plates.py', 'plate_patch.py', 'dashboard.py', 'vision.py', 'vision_probe.py', 'backport.py', 'backport.json', 'upstream/LICENSE', 'upstream/NOTICE'):
+for name in ('install.sh', 'enable-boot.sh', 'keystone-aiport.sh', 'low-power.py', 'transcription.py', 'adaptive.py', 'scheduler.py', 'plates.py', 'plate_patch.py', 'dashboard.py', 'vision.py', 'vision_probe.py', 'backport.py', 'backport.json', 'quality.py', 'quality_runtime.py', 'reid_probe.py', 'upstream/LICENSE', 'upstream/NOTICE'):
     folder = root / 'src' if name.endswith(('.py','.json')) else root
     data = (folder / name).read_text()
     digest = hashlib.sha256(data.encode()).hexdigest()
