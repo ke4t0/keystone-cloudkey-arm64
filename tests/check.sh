@@ -48,3 +48,4 @@ python3 -B tests/vision-check.py
 python3 -B tests/backport-check.py
 python3 -B tests/quality-check.py
 python3 -B tests/probe-check.py
+python3 -B tests/reid-check.py

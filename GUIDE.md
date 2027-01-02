@@ -35,6 +35,9 @@ Start with one CloudKey. Let any benchmark finish first. This optional extension
 | 35 | `quality-filter` | Allow the detector to skip likely non-speech clips after observation. |
 | 36 | `quality-off` | Restore the pre-quality application file. |
 | 37 | `reid-test` | Run a separate OSNet probe without changing Protect or restarting services. |
+| 38 | `reid-observe` | Start the local observer. Restarts Keystone. |
+| 39 | `reid-status` | Show aggregate similarity and workload counters. |
+| 40 | `reid-off` | Restore the previous runtime and restart Keystone. |
 
 Options 34–36 restart Keystone, interrupt streams and reset counters. A failed activation attempts to restore the previous mode and verify that services reconnect. Unknown source edits stop the operation. Option 36 also works when the status endpoint is down. If a restart is interrupted, retry 36. Downloaded weights remain available locally.
 
@@ -58,6 +61,19 @@ bash run.sh reid-test reference.jpg same-person.jpg different-person.jpg
 The probe uses temporary private mounts and reports each stage on stderr. If it stops, keep the last stage and any error or signal. A SIGKILL can indicate memory pressure. Check kernel logs before retrying. Leave the service running.
 
 The default test checks shape, latency and repeatability with synthetic inputs. The optional test uses RGB, 128 × 256 pixels and ImageNet normalisation. Use JPEG or PNG images under 4 MiB and 4 megapixels each. Compare scores across several scenes. A higher score indicates closer embeddings. No identity threshold is calibrated. The probe emits aggregate numbers and writes no images or embeddings. It does not enable live ReID or modify the search index.
+
+### Live ReID observation
+
+After option 37 passes, finish any benchmark. Use option 38 on **one unit** during a maintenance window. Activation and removal briefly interrupt AI Port streams and clear runtime counters. Activation backs up the current application and attempts rollback if service checks fail. Keep this launcher for option 40. Remove the observer before changing quality settings.
+
+For a controlled test, walk past two authorised cameras within five minutes. Both cameras must send person events with bounding boxes to the **same AI Key**. Run `bash run.sh reid-status` before and after. Repeat with different people for comparison.
+
+- `scans` counts calls to the event frame scanner. `noBoxes` includes missing metadata or no frame within half a second. The observer skips face-only boxes. It does not read raw AI Port streams.
+- `embedded` counts usable person tracks. The observer considers up to three cached frames and four tracks per event. It ranks crops by sharpness, size and exposure, then suppresses repeated camera, event and track combinations in the recent gallery.
+- `crossCameraQueries` counts tracks compared with at least one other camera. `pairs` counts individual comparisons. Each query contributes its highest cosine score to one bin. The bins are below 0.60, 0.60 to under 0.75, 0.75 to under 0.90 and 0.90 or higher. These are descriptive ranges. A high score cannot confirm identity or establish accuracy.
+- `busy`, `lowMemory` and `poorCrop` count skipped work. A low-priority CPU process runs one batch at a time with a three-second pause between successful batches. `lastBatchMs` includes process and model startup. If errors rise, check `lastError` and use option 40.
+
+The observer keeps up to 64 embeddings in process memory for about five minutes. Its status contains only aggregate counters and diagnostics. It does not save crops or vectors to files, share them between units, label people, or change Protect events or search results.
 
 ## Camera and plate backport
 

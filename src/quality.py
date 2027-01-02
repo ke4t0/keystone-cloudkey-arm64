@@ -99,6 +99,7 @@ def verify(before,mode):
 
 
 def change(mode):
+    require(not OBSERVER.exists(),'Run reid-off before changing quality mode.')
     current,variants = inspect()
     previous = next(k for k,v in variants.items() if v==current)
     if mode=='off':
@@ -147,6 +148,84 @@ def change(mode):
     report(after)
 
 
+OBSERVER = BASE/'reid-before.py'
+
+
+def observe_patch(original):
+    edit = host.lib['replace_one']
+    helper = Path(__file__).with_name('reid_runtime.py').read_text()
+    src = edit(original.decode(),'class KeystoneRuntime:',helper+'\n\nclass KeystoneRuntime:')
+    src = edit(src,'            self.search = SearchService(','''            self.ks_observer = CloudKeyObserver()
+            self.ks_observer.attach(self.worker)
+            self.search = SearchService(''')
+    return edit(src,'            "lpr": self._lpr_status(),','''            "lpr": self._lpr_status(),
+            "cloudkeyReid": self.ks_observer.report() if hasattr(self,"ks_observer") else {},''').encode()
+
+
+def observation_status(s):
+    print(json.dumps(dict(observer=s.get('cloudkeyReid',{'mode':'off'}),
+        connected=s['control']['connected'],search=s['search']['connected'],
+        availableMiB=host.memory(),backupPresent=OBSERVER.exists()),indent=2))
+
+
+def wait_observer(before,enabled):
+    deadline = time.monotonic()+180
+    while time.monotonic()<deadline:
+        time.sleep(5)
+        try:
+            s = host.status()
+            if ((s.get('cloudkeyReid',{}).get('mode')=='observe')==enabled
+                    and backport.healthy(before,s)
+                    and (not before or before.get('cloudkeyQuality',{}).get('mode')==s.get('cloudkeyQuality',{}).get('mode'))):
+                return s
+        except (KeyError,OSError,ValueError,subprocess.SubprocessError):
+            continue
+    raise RuntimeError('Observer health check timed out.')
+
+
+def observation(enabled):
+    require(not OBSERVER.is_symlink() and SOURCE.resolve()==SOURCE,'Unexpected observer path.')
+    current = SOURCE.read_bytes()
+    if enabled:
+        require(not OBSERVER.exists(),'Observer backup exists. Check reid-status or use reid-off.')
+        original,_ = inspect()
+        require(original==current,'Source changed.')
+        desired = observe_patch(original)
+        before = host.status()
+        require(before['control']['connected'] and before['search']['connected'],'Reconnect first.')
+        require(host.memory()>=320,'Retry when at least 320 MiB is available.')
+        install('osnet')
+    else:
+        require(OBSERVER.is_file(),'No observer backup.')
+        desired = OBSERVER.read_bytes()
+        require(current in (desired,observe_patch(desired)),'Source changed. Backup retained.')
+        try:
+            before = host.status()
+        except (OSError,ValueError,subprocess.SubprocessError):
+            before = {}
+    backport.check_compile({'app':desired.decode()})
+    require(SOURCE.read_bytes()==current,'Source changed during checks.')
+    if enabled:
+        host.atomic(OBSERVER,current,0o600)
+    print('Restarting Keystone and checking active cameras and services.',flush=True)
+    try:
+        host.atomic(SOURCE,desired,0o644)
+        host.restart()
+        after = wait_observer(before,enabled)
+    except BaseException:
+        if enabled:
+            require(SOURCE.read_bytes() in (current,desired),'Unexpected edit. Backup retained.')
+            host.atomic(SOURCE,current,0o644)
+            host.restart()
+            wait_observer(before,False)
+            OBSERVER.unlink()
+            print('Restored previous runtime.',file=sys.stderr)
+        raise
+    if not enabled:
+        OBSERVER.unlink()
+    observation_status(after)
+
+
 def reid(paths):
     require(len(paths) in (0,3),'Provide no files or three cropped images: reference, same, different.')
     require(host.memory()>=320,'Retry when at least 320 MiB is available.')
@@ -171,10 +250,15 @@ if __name__=='__main__':
         with open('/run/ks64lab.lock','a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
             action=sys.argv[1]
-            if action=='reid':
+            if action=='reid-status':
+                observation_status(host.status())
+            elif action in ('reid-observe','reid-off'):
+                observation(action=='reid-observe')
+            elif action=='reid':
                 reid(sys.argv[2:])
             elif action=='status':
-                inspect()
+                if not OBSERVER.exists():
+                    inspect()
                 report(host.status())
             else:
                 change(action)

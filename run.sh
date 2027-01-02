@@ -3558,6 +3558,7 @@ def verify(before,mode):
 
 
 def change(mode):
+    require(not OBSERVER.exists(),'Run reid-off before changing quality mode.')
     current,variants = inspect()
     previous = next(k for k,v in variants.items() if v==current)
     if mode=='off':
@@ -3606,6 +3607,84 @@ def change(mode):
     report(after)
 
 
+OBSERVER = BASE/'reid-before.py'
+
+
+def observe_patch(original):
+    edit = host.lib['replace_one']
+    helper = Path(__file__).with_name('reid_runtime.py').read_text()
+    src = edit(original.decode(),'class KeystoneRuntime:',helper+'\n\nclass KeystoneRuntime:')
+    src = edit(src,'            self.search = SearchService(','''            self.ks_observer = CloudKeyObserver()
+            self.ks_observer.attach(self.worker)
+            self.search = SearchService(''')
+    return edit(src,'            "lpr": self._lpr_status(),','''            "lpr": self._lpr_status(),
+            "cloudkeyReid": self.ks_observer.report() if hasattr(self,"ks_observer") else {},''').encode()
+
+
+def observation_status(s):
+    print(json.dumps(dict(observer=s.get('cloudkeyReid',{'mode':'off'}),
+        connected=s['control']['connected'],search=s['search']['connected'],
+        availableMiB=host.memory(),backupPresent=OBSERVER.exists()),indent=2))
+
+
+def wait_observer(before,enabled):
+    deadline = time.monotonic()+180
+    while time.monotonic()<deadline:
+        time.sleep(5)
+        try:
+            s = host.status()
+            if ((s.get('cloudkeyReid',{}).get('mode')=='observe')==enabled
+                    and backport.healthy(before,s)
+                    and (not before or before.get('cloudkeyQuality',{}).get('mode')==s.get('cloudkeyQuality',{}).get('mode'))):
+                return s
+        except (KeyError,OSError,ValueError,subprocess.SubprocessError):
+            continue
+    raise RuntimeError('Observer health check timed out.')
+
+
+def observation(enabled):
+    require(not OBSERVER.is_symlink() and SOURCE.resolve()==SOURCE,'Unexpected observer path.')
+    current = SOURCE.read_bytes()
+    if enabled:
+        require(not OBSERVER.exists(),'Observer backup exists. Check reid-status or use reid-off.')
+        original,_ = inspect()
+        require(original==current,'Source changed.')
+        desired = observe_patch(original)
+        before = host.status()
+        require(before['control']['connected'] and before['search']['connected'],'Reconnect first.')
+        require(host.memory()>=320,'Retry when at least 320 MiB is available.')
+        install('osnet')
+    else:
+        require(OBSERVER.is_file(),'No observer backup.')
+        desired = OBSERVER.read_bytes()
+        require(current in (desired,observe_patch(desired)),'Source changed. Backup retained.')
+        try:
+            before = host.status()
+        except (OSError,ValueError,subprocess.SubprocessError):
+            before = {}
+    backport.check_compile({'app':desired.decode()})
+    require(SOURCE.read_bytes()==current,'Source changed during checks.')
+    if enabled:
+        host.atomic(OBSERVER,current,0o600)
+    print('Restarting Keystone and checking active cameras and services.',flush=True)
+    try:
+        host.atomic(SOURCE,desired,0o644)
+        host.restart()
+        after = wait_observer(before,enabled)
+    except BaseException:
+        if enabled:
+            require(SOURCE.read_bytes() in (current,desired),'Unexpected edit. Backup retained.')
+            host.atomic(SOURCE,current,0o644)
+            host.restart()
+            wait_observer(before,False)
+            OBSERVER.unlink()
+            print('Restored previous runtime.',file=sys.stderr)
+        raise
+    if not enabled:
+        OBSERVER.unlink()
+    observation_status(after)
+
+
 def reid(paths):
     require(len(paths) in (0,3),'Provide no files or three cropped images: reference, same, different.')
     require(host.memory()>=320,'Retry when at least 320 MiB is available.')
@@ -3630,10 +3709,15 @@ if __name__=='__main__':
         with open('/run/ks64lab.lock','a') as lock:
             fcntl.flock(lock,fcntl.LOCK_EX | fcntl.LOCK_NB)
             action=sys.argv[1]
-            if action=='reid':
+            if action=='reid-status':
+                observation_status(host.status())
+            elif action in ('reid-observe','reid-off'):
+                observation(action=='reid-observe')
+            elif action=='reid':
                 reid(sys.argv[2:])
             elif action=='status':
-                inspect()
+                if not OBSERVER.exists():
+                    inspect()
                 report(host.status())
             else:
                 change(action)
@@ -3642,7 +3726,7 @@ if __name__=='__main__':
     except (OSError,ValueError,KeyError,RuntimeError) as exc:
         sys.exit(str(exc))
 KS_SCRIPT
-echo "af4abe5414ce0a545c42450dcb4b7a2992c5d3c80d168b7fab52afaf0fcd6815  $stage/quality.py" | sha256sum -c --status
+echo "55c6c5d8b853783b693dc93648ab6dac1881fbf3405401c858fd3482a71e2587  $stage/quality.py" | sha256sum -c --status
 cat > "$stage/quality_runtime.py" <<'KS_SCRIPT'
 # CloudKey CPU-only extensions. Embedded into the pinned runtime by quality.py.
 import threading as _ks_threading
@@ -3884,6 +3968,204 @@ if real:
 print(json.dumps(report,indent=2))
 KS_SCRIPT
 echo "81fec70f2f7f1fbe493091f50d3e397b98be3152a24ce5406efd56a38ddd3a07  $stage/reid_probe.py" | sha256sum -c --status
+cat > "$stage/reid_runtime.py" <<'KS_SCRIPT'
+# Local observation only. No Protect writes, named identities or persistence.
+class CloudKeyObserver:
+    # Keep native inference failures outside the service process.
+    child = """
+import os, resource, sys
+resource.setrlimit(resource.RLIMIT_CORE,(0,0))
+os.nice(5)
+import numpy as np
+import onnxruntime as ort
+ort.disable_telemetry_events()
+opts = ort.SessionOptions()
+opts.intra_op_num_threads = 2
+opts.inter_op_num_threads = 1
+opts.enable_cpu_mem_arena = False
+opts.enable_mem_pattern = False
+opts.add_session_config_entry('session.intra_op.allow_spinning','0')
+session = ort.InferenceSession('/opt/ks64-quality/osnet.onnx',opts,providers=['CPUExecutionProvider'])
+images = np.frombuffer(sys.stdin.buffer.read(),dtype=np.uint8).reshape(-1,256,128,3)
+batch = np.zeros((16,3,256,128),dtype=np.float32)
+batch[:len(images)] = ((images.astype(np.float32)/255-[.485,.456,.406])/[.229,.224,.225]).transpose(0,3,1,2)
+out = session.run(None,{'input':batch})[0][:len(images)]
+norm = np.linalg.norm(out,axis=1,keepdims=True)
+if not np.isfinite(out).all() or (norm<1e-7).any():
+    raise ValueError('Invalid output')
+sys.stdout.buffer.write((out/norm).astype(np.float32).tobytes())
+"""
+
+    def __init__(self):
+        import queue, threading
+        self.pending = queue.Queue(maxsize=2)
+        self.lock = threading.Lock()
+        self.gallery = []
+        self.last_error = None
+        self.counts = dict.fromkeys(('scans','queued','noBoxes','busy','lowMemory','duplicates',
+            'poorCrop','embedded','crossCameraQueries','pairs','below60','from60','from75',
+            'from90','errors','lastBatchMs'),0)
+
+    def report(self):
+        with self.lock:
+            return dict(self.counts,mode='observe',pending=self.pending.qsize(),lastError=self.last_error)
+
+    def add(self,key,n=1):
+        with self.lock:
+            self.counts[key] += n
+
+    def failure(self,exc):
+        with self.lock:
+            self.counts['errors'] += 1
+            code = getattr(exc,'returncode',None)
+            self.last_error = type(exc).__name__ if code is None else f'child exit {code}'
+
+    def attach(self,worker):
+        import threading
+        from .worker import collect_person_boxes
+        original = worker._scan_faces
+        async def scan(body, frame_cache, *, clip_start, clip_end, priority_ts):
+            result = await original(body,frame_cache,clip_start=clip_start,clip_end=clip_end,
+                                    priority_ts=priority_ts)
+            try:
+                self.add('scans')
+                if worker._queue.qsize() or worker.live_active>1 or self.pending.full():
+                    self.add('busy')
+                elif body.get('camera') and body.get('event') and frame_cache:
+                    boxes = collect_person_boxes(body,clip_start,clip_end)
+                    self.offer(str(body['camera']),str(body['event']),boxes,frame_cache,priority_ts)
+                else:
+                    self.add('noBoxes')
+            except Exception as exc:
+                self.failure(exc)
+            return result
+        threading.Thread(target=self.loop,args=(worker,),daemon=True,name='ks-observe').start()
+        worker._scan_faces = scan
+
+    def offer(self,camera,event,boxes,frames,priority):
+        import time
+        tracks = {}
+        times = list(dict.fromkeys(t for t in [*priority,*frames] if t in frames))[:3]
+        for ts,track,box,kind in boxes:
+            if kind!='person' or not times:
+                continue
+            t = min(times,key=lambda t:abs(t-ts))
+            if abs(t-ts)>500 or len(frames[t])>4194304:
+                continue
+            if track not in tracks and len(tracks)>=4:
+                continue
+            choices = tracks.setdefault(track,{})
+            if t not in choices or abs(ts-t)<choices[t][0]:
+                choices[t] = (abs(ts-t),tuple(box),frames[t])
+        if not tracks:
+            self.add('noBoxes')
+            return
+        self.pending.put_nowait((time.monotonic(),camera,event,tracks))
+        self.add('queued')
+
+    @staticmethod
+    def best(choices):
+        from PIL import Image
+        from io import BytesIO
+        import numpy as np
+        best = None
+        score = 0
+        for _,box,data in choices.values():
+            x,y,w,h = [v/1000 for v in box]
+            if not (0<=x<x+w<=1.001 and 0<=y<y+h<=1.001):
+                continue
+            with Image.open(BytesIO(data),formats=['JPEG','PNG']) as im:
+                if im.width*im.height>10000000:
+                    continue
+                width,height = w*im.width,h*im.height
+                if width<32 or height<80 or not .18<=width/height<=1.1:
+                    continue
+                im.draft('RGB',(960,540))
+                rect = (round(x*im.width),round(y*im.height),
+                        round((x+w)*im.width),round((y+h)*im.height))
+                rgb = im.crop(rect).convert('RGB').resize((128,256),Image.Resampling.BILINEAR)
+                grey = np.asarray(rgb.convert('L'),dtype=np.float32)
+                sharp = np.diff(grey,axis=0).var()+np.diff(grey,axis=1).var()
+                quality = sharp*min(height,400)*max(0,1-abs(grey.mean()-128)/120)
+                if quality>score:
+                    best,score = rgb.tobytes(),quality
+        return best
+
+    @staticmethod
+    def available():
+        with open('/proc/meminfo') as f:
+            return any(line.startswith('MemAvailable:') and int(line.split()[1])>=320*1024 for line in f)
+
+    @classmethod
+    def infer(cls,crops):
+        import subprocess, sys
+        import numpy as np
+        out = subprocess.run([sys.executable,'-I','-B','-c',cls.child],
+            input=b''.join(crops),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+            env={'OPENBLAS_NUM_THREADS':'1','OMP_NUM_THREADS':'2','MALLOC_ARENA_MAX':'2'},
+            check=True,timeout=15)
+        return np.frombuffer(out.stdout,dtype=np.float32).reshape(len(crops),512)
+
+    def process(self,item):
+        import time
+        stamp,camera,event,tracks = item
+        if not self.available():
+            self.add('lowMemory')
+            return
+        keys,images = [],[]
+        for track,choices in tracks.items():
+            key = (camera,event,track)
+            if any(old==key for _,old,_ in self.gallery):
+                self.add('duplicates')
+                continue
+            image = self.best(choices)
+            if image is None:
+                self.add('poorCrop')
+                continue
+            keys.append(key)
+            images.append(image)
+        if not images:
+            return False
+        start = time.monotonic()
+        vectors = self.infer(images)
+        with self.lock:
+            self.counts['lastBatchMs'] = round((time.monotonic()-start)*1000)
+        for key,vector in zip(keys,vectors):
+            scores = [float(vector@v) for t,k,v in self.gallery if k[0]!=camera and 0<=stamp-t<=300]
+            if scores:
+                self.add('pairs',len(scores))
+                self.add('crossCameraQueries')
+                high = max(scores)
+                self.add('from90' if high>=.90 else 'from75' if high>=.75 else
+                         'from60' if high>=.60 else 'below60')
+            self.gallery.append((stamp,key,vector.copy()))
+            self.gallery = self.gallery[-64:]
+            self.add('embedded')
+        return True
+
+    def loop(self,worker):
+        import time,queue
+        until = 0
+        while True:
+            self.gallery = [row for row in self.gallery if time.monotonic()-row[0]<300]
+            try:
+                item = self.pending.get(timeout=1)
+            except queue.Empty:
+                continue
+            try:
+                now = time.monotonic()
+                if now<until or now-item[0]>8 or worker.live_active>1 or worker._queue.qsize():
+                    self.add('busy')
+                elif self.process(item):
+                    until = time.monotonic()+3
+            except Exception as exc:
+                self.failure(exc)
+                until = time.monotonic()+30
+            finally:
+                del item
+                self.pending.task_done()
+KS_SCRIPT
+echo "147fc211e27ab8b3acb42bb6da8d73cac7e658b0414547cb0e65a625e6435716  $stage/reid_runtime.py" | sha256sum -c --status
 cat > "$stage/probe_host.py" <<'KS_SCRIPT'
 """Run a CPU probe with private mounts independent of the service."""
 import signal
@@ -4303,7 +4585,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off|quality-status|quality-on|quality-filter|quality-off|reid-test [reference same different]]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off|quality-status|quality-on|quality-filter|quality-off|reid-observe|reid-status|reid-off|reid-test [reference same different]]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -4324,6 +4606,7 @@ launch(){
    echo "30) Backport status  31) Apply backport  32) Restore pre-backport sources"
    echo "33) Quality status   34) Quality on (observe speech)   35) Filter non-speech"
    echo "36) Quality off      37) Isolated OSNet test"
+   echo '38) Observe ReID     39) ReID status   40) ReID off'
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
@@ -4351,6 +4634,11 @@ launch(){
    if confirm 'Allow VAD to skip audio? Quiet speech may be missed. Restarts Keystone.'; then python3 -B "$stage/quality.py" filter; fi;;
   36|quality-off)
    if confirm 'Restore original runtime and restart Keystone?'; then python3 -B "$stage/quality.py" off; fi;;
+  38|reid-observe)
+   if confirm 'Observe person similarity locally in RAM? Restarts Keystone on this unit.'; then python3 -B "$stage/quality.py" reid-observe; fi;;
+  39|reid-status) python3 -B "$stage/quality.py" reid-status;;
+  40|reid-off)
+   if confirm 'Remove observer and restart Keystone?'; then python3 -B "$stage/quality.py" reid-off; fi;;
   37|reid-test)
    if confirm 'Run isolated OSNet test? Downloads 0.91 MB. No restart.'; then python3 -B "$stage/quality.py" reid "${@:2}"; fi;;
   30|backport-status) python3 -B "$stage/backport.py" status;;

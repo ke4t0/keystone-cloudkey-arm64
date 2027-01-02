@@ -36,6 +36,8 @@ Choose **25** for a live dashboard or **19** for a five-minute benchmark. Use **
 
 **[Quality mode](GUIDE.md#quality-mode)** adds local face enhancement, frame selection and plate retries. Start with **34** to observe speech decisions, then check **33**. **37** tests OSNet independently of live search.
 
+[Optional ReID observation](GUIDE.md#live-reid-observation) compares recent person events across cameras on one unit and reports aggregate scores.
+
 **Test status.** Live indexing, Find Anything, AI Port detections and speech segments have been observed on hardware. The add-ons are experimental. Scheduling gains, continuous recording, face matching, ReID and plate recognition accuracy still need validation.
 
 ## Recovery and privacy

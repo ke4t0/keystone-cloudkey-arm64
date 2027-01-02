@@ -14,7 +14,7 @@ launch(){
  local base=/data/keystone-arm64 choice=${1:-menu} addr gw host answer
  export KS_DISK=/data
  if [[ $choice == --help ]]; then
-  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off|quality-status|quality-on|quality-filter|quality-off|reid-test [reference same different]]'
+  echo 'Usage: run.sh [menu|check|install|status|verify|start|boot|aiport-status|aiport-enable|aiport-disable|aiport-diagnose|low-power|low-power-status|low-power-off|stt-enable|stt-status|stt-off|adaptive-enable|adaptive-status|adaptive-off|benchmark [seconds]|lpr-enable|lpr-status|lpr-off|lpr-au|lpr-monitor|dashboard|vision-status|vision-test|memory-on|memory-off|backport-status|backport-on|backport-off|quality-status|quality-on|quality-filter|quality-off|reid-observe|reid-status|reid-off|reid-test [reference same different]]'
   return
  fi
  [[ $EUID == 0 ]] || { echo 'Run as root on your CloudKey.' >&2; return 1; }
@@ -35,6 +35,7 @@ launch(){
    echo "30) Backport status  31) Apply backport  32) Restore pre-backport sources"
    echo "33) Quality status   34) Quality on (observe speech)   35) Filter non-speech"
    echo "36) Quality off      37) Isolated OSNet test"
+   echo '38) Observe ReID     39) ReID status   40) ReID off'
   else
    echo '7) Check requirements    8) Fresh installation or resume downloads'
   fi
@@ -62,6 +63,11 @@ launch(){
    if confirm 'Allow VAD to skip audio? Quiet speech may be missed. Restarts Keystone.'; then python3 -B "$stage/quality.py" filter; fi;;
   36|quality-off)
    if confirm 'Restore original runtime and restart Keystone?'; then python3 -B "$stage/quality.py" off; fi;;
+  38|reid-observe)
+   if confirm 'Observe person similarity locally in RAM? Restarts Keystone on this unit.'; then python3 -B "$stage/quality.py" reid-observe; fi;;
+  39|reid-status) python3 -B "$stage/quality.py" reid-status;;
+  40|reid-off)
+   if confirm 'Remove observer and restart Keystone?'; then python3 -B "$stage/quality.py" reid-off; fi;;
   37|reid-test)
    if confirm 'Run isolated OSNet test? Downloads 0.91 MB. No restart.'; then python3 -B "$stage/quality.py" reid "${@:2}"; fi;;
   30|backport-status) python3 -B "$stage/backport.py" status;;
